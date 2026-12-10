@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -76,7 +79,7 @@ jobs:
           tagName: v__VERSION__
           releaseName: "Klipz v__VERSION__"
           releaseBody: "Automated release build of Klipz."
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: --target ${{ matrix.target }}
 
