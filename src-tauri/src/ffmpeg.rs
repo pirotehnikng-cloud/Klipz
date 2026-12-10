@@ -366,9 +366,9 @@ pub async fn compress_video(
             "fast".into(),
             "-b:v".into(),
             vb_str.clone(),
-            "-pass".into(),
+            "-pass:v".into(),
             "1".into(),
-            "-passlogfile".into(),
+            "-passlogfile:v".into(),
             pass_log_str.clone(),
             "-an".into(),
             "-f".into(),
@@ -398,9 +398,9 @@ pub async fn compress_video(
             "fast".into(),
             "-b:v".into(),
             vb_str,
-            "-pass".into(),
+            "-pass:v".into(),
             "2".into(),
-            "-passlogfile".into(),
+            "-passlogfile:v".into(),
             pass_log_str.clone(),
         ];
 
