@@ -108,7 +108,7 @@ fn calculate_encoding_plan(
 pub async fn probe_video(app: AppHandle, path: String) -> Result<VideoMetadata, String> {
     let output = app
         .shell()
-        .sidecar("binaries/ffprobe")
+        .sidecar("ffprobe")
         .map_err(|e| format!("Failed to create ffprobe sidecar: {e}"))?
         .args([
             "-v",
@@ -206,7 +206,7 @@ async fn run_ffmpeg_pass(
 ) -> Result<(), String> {
     let (mut rx, child) = app
         .shell()
-        .sidecar("binaries/ffmpeg")
+        .sidecar("ffmpeg")
         .map_err(|e| format!("Failed to create ffmpeg sidecar: {e}"))?
         .args(args)
         .spawn()
