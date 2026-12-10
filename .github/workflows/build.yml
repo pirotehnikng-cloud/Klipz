@@ -83,6 +83,31 @@ jobs:
           prerelease: false
           args: --target ${{ matrix.target }}
 
+      - name: Package portable Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $releaseDir = "src-tauri/target/${{ matrix.target }}/release"
+          $portableDir = "portable_tmp/Klipz"
+          New-Item -ItemType Directory -Force -Path $portableDir
+          Copy-Item "$releaseDir/klipz.exe" "$portableDir/Klipz.exe"
+          Copy-Item "$releaseDir/ffmpeg.exe" "$portableDir/ffmpeg.exe"
+          Copy-Item "$releaseDir/ffprobe.exe" "$portableDir/ffprobe.exe"
+          if (Test-Path "$releaseDir/WebView2Loader.dll") {
+            Copy-Item "$releaseDir/WebView2Loader.dll" "$portableDir/WebView2Loader.dll"
+          }
+          Compress-Archive -Path "$portableDir/*" -DestinationPath "Klipz-portable-win-x64.zip" -Force
+          Remove-Item -Recurse -Force portable_tmp
+
+      - name: Upload portable ZIP to Release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          gh release upload "v$ver" "Klipz-portable-win-x64.zip" --clobber
+
       - name: Upload installers as workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -91,4 +116,5 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            Klipz-portable-win-x64.zip
           if-no-files-found: ignore
