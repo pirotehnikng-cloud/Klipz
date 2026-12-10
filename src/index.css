@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+/* Custom range input styling for trim handles */
+input[type="range"].trim-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  pointer-events: none;
+}
+
+input[type="range"].trim-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: auto;
+  height: 20px;
+  width: 12px;
+  border-radius: 4px;
+  background: #10b981;
+  border: 2px solid #ecfdf5;
+  cursor: ew-resize;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+input[type="range"].trim-slider::-webkit-slider-thumb:hover {
+  background: #34d399;
+}

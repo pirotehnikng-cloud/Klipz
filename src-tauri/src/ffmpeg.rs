@@ -1,0 +1,446 @@
+use crate::AppState;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_shell::process::CommandEvent;
+use tauri_plugin_shell::ShellExt;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct VideoMetadata {
+    pub path: String,
+    pub filename: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub has_audio: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CompressOptions {
+    pub input_path: String,
+    pub output_path: String,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub target_size_mb: f64,
+    pub mute: bool,
+    pub two_pass: bool,
+    pub has_audio: bool,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_fps: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ProgressPayload {
+    pub phase: u8,
+    pub total_phases: u8,
+    pub percent: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct CompressResult {
+    pub output_path: String,
+    pub final_size_bytes: u64,
+    pub video_bitrate_kbps: u32,
+    pub target_height: u32,
+}
+
+struct EncodingPlan {
+    video_bitrate_kbps: u32,
+    audio_bitrate_kbps: u32,
+    max_height: u32,
+    cap_fps_30: bool,
+}
+
+fn parse_fps(rate_str: &str) -> f64 {
+    if let Some((num_s, den_s)) = rate_str.split_once('/') {
+        let num: f64 = num_s.parse().unwrap_or(30.0);
+        let den: f64 = den_s.parse().unwrap_or(1.0);
+        if den > 0.0 {
+            return num / den;
+        }
+    }
+    rate_str.parse().unwrap_or(30.0)
+}
+
+fn calculate_encoding_plan(
+    duration: f64,
+    target_size_mb: f64,
+    mute: bool,
+    has_audio: bool,
+    src_fps: f64,
+) -> EncodingPlan {
+    let safe_duration = duration.max(0.5);
+    let target_kb = target_size_mb * 8192.0;
+    let total_budget_kbps = (target_kb * 0.93) / safe_duration;
+
+    let audio_bitrate_kbps = if mute || !has_audio {
+        0
+    } else if total_budget_kbps > 1500.0 {
+        128
+    } else {
+        96
+    };
+
+    let video_bitrate = (total_budget_kbps - audio_bitrate_kbps as f64).max(120.0);
+    let video_bitrate_kbps = video_bitrate.round() as u32;
+
+    let (max_height, cap_fps_30) = if video_bitrate > 2500.0 {
+        (1080, false)
+    } else if video_bitrate >= 1000.0 {
+        (720, false)
+    } else {
+        (480, src_fps > 35.0)
+    };
+
+    EncodingPlan {
+        video_bitrate_kbps,
+        audio_bitrate_kbps,
+        max_height,
+        cap_fps_30,
+    }
+}
+
+#[tauri::command]
+pub async fn probe_video(app: AppHandle, path: String) -> Result<VideoMetadata, String> {
+    let output = app
+        .shell()
+        .sidecar("binaries/ffprobe")
+        .map_err(|e| format!("Failed to create ffprobe sidecar: {e}"))?
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            &path,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ffprobe failed: {stderr}"));
+    }
+
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Failed to parse ffprobe JSON: {e}"))?;
+
+    let streams = json["streams"]
+        .as_array()
+        .ok_or_else(|| "No streams found in media file".to_string())?;
+
+    let video_stream = streams
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .ok_or_else(|| "No video stream found in file".to_string())?;
+
+    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+
+    let width = video_stream["width"].as_u64().unwrap_or(1920) as u32;
+    let height = video_stream["height"].as_u64().unwrap_or(1080) as u32;
+    let fps_str = video_stream["r_frame_rate"]
+        .as_str()
+        .or_else(|| video_stream["avg_frame_rate"].as_str())
+        .unwrap_or("30/1");
+    let fps = parse_fps(fps_str);
+
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| {
+            video_stream["duration"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+        })
+        .unwrap_or(0.0);
+
+    let size_bytes = json["format"]["size"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| std::fs::metadata(&path).ok().map(|m| m.len()))
+        .unwrap_or(0);
+
+    let filename = PathBuf::from(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video.mp4".to_string());
+
+    Ok(VideoMetadata {
+        path,
+        filename,
+        duration,
+        width,
+        height,
+        fps,
+        has_audio,
+        size_bytes,
+    })
+}
+
+#[tauri::command]
+pub fn cancel_compression(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut cancelled) = state.cancelled.lock() {
+        *cancelled = true;
+    }
+    if let Ok(mut child_guard) = state.active_child.lock() {
+        if let Some(child) = child_guard.take() {
+            let _ = child.kill();
+        }
+    }
+    Ok(())
+}
+
+async fn run_ffmpeg_pass(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    args: Vec<String>,
+    trim_duration: f64,
+    phase: u8,
+    total_phases: u8,
+) -> Result<(), String> {
+    let (mut rx, child) = app
+        .shell()
+        .sidecar("binaries/ffmpeg")
+        .map_err(|e| format!("Failed to create ffmpeg sidecar: {e}"))?
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg: {e}"))?;
+
+    if let Ok(mut guard) = state.active_child.lock() {
+        *guard = Some(child);
+    }
+
+    let mut stderr_tail = String::new();
+    let mut exit_code: Option<i32> = None;
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            CommandEvent::Stdout(line_bytes) => {
+                let line = String::from_utf8_lossy(&line_bytes);
+                for part in line.lines() {
+                    if let Some(us_str) = part.strip_prefix("out_time_ms=") {
+                        if let Ok(us) = us_str.trim().parse::<f64>() {
+                            let secs = us / 1_000_000.0;
+                            let pct = ((secs / trim_duration.max(0.1)) * 100.0).clamp(0.0, 100.0);
+                            let _ = app.emit(
+                                "compression-progress",
+                                ProgressPayload {
+                                    phase,
+                                    total_phases,
+                                    percent: pct,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            CommandEvent::Stderr(err_bytes) => {
+                let text = String::from_utf8_lossy(&err_bytes);
+                stderr_tail.push_str(&text);
+                if stderr_tail.len() > 2000 {
+                    let split_at = stderr_tail.len() - 1500;
+                    stderr_tail = stderr_tail.split_off(split_at);
+                }
+            }
+            CommandEvent::Terminated(payload) => {
+                exit_code = payload.code;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(mut guard) = state.active_child.lock() {
+        *guard = None;
+    }
+
+    let is_cancelled = state.cancelled.lock().map(|c| *c).unwrap_or(false);
+    if is_cancelled {
+        return Err("Compression cancelled".to_string());
+    }
+
+    if exit_code != Some(0) {
+        return Err(format!(
+            "ffmpeg exited with code {:?}: {}",
+            exit_code,
+            stderr_tail.trim()
+        ));
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn compress_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    options: CompressOptions,
+) -> Result<CompressResult, String> {
+    if let Ok(mut cancelled) = state.cancelled.lock() {
+        *cancelled = false;
+    }
+
+    let trim_duration = (options.end_time - options.start_time).max(0.5);
+    let plan = calculate_encoding_plan(
+        trim_duration,
+        options.target_size_mb,
+        options.mute,
+        options.has_audio,
+        options.src_fps,
+    );
+
+    let mut vf_parts = vec![format!("scale=-2:'min(ih,{})'", plan.max_height)];
+    if plan.cap_fps_30 {
+        vf_parts.push("fps=30".to_string());
+    }
+    let vf = vf_parts.join(",");
+
+    let start_str = format!("{:.3}", options.start_time);
+    let end_str = format!("{:.3}", options.end_time);
+    let vb_str = format!("{}k", plan.video_bitrate_kbps);
+
+    let pass_log_path = std::env::temp_dir().join(format!("klipz_pass_{}", std::process::id()));
+    let pass_log_str = pass_log_path.to_string_lossy().to_string();
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+    if options.two_pass {
+        // Pass 1
+        let pass1_args = vec![
+            "-y".into(),
+            "-ss".into(),
+            start_str.clone(),
+            "-to".into(),
+            end_str.clone(),
+            "-i".into(),
+            options.input_path.clone(),
+            "-vf".into(),
+            vf.clone(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "medium".into(),
+            "-b:v".into(),
+            vb_str.clone(),
+            "-pass".into(),
+            "1".into(),
+            "-passlogfile".into(),
+            pass_log_str.clone(),
+            "-an".into(),
+            "-f".into(),
+            "mp4".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            null_sink.into(),
+        ];
+
+        run_ffmpeg_pass(&app, &state, pass1_args, trim_duration, 1, 2).await?;
+
+        // Pass 2
+        let mut pass2_args = vec![
+            "-y".into(),
+            "-ss".into(),
+            start_str,
+            "-to".into(),
+            end_str,
+            "-i".into(),
+            options.input_path.clone(),
+            "-vf".into(),
+            vf,
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "medium".into(),
+            "-b:v".into(),
+            vb_str,
+            "-pass".into(),
+            "2".into(),
+            "-passlogfile".into(),
+            pass_log_str.clone(),
+        ];
+
+        if plan.audio_bitrate_kbps == 0 {
+            pass2_args.push("-an".into());
+        } else {
+            pass2_args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                format!("{}k", plan.audio_bitrate_kbps),
+            ]);
+        }
+
+        pass2_args.extend([
+            "-movflags".into(),
+            "+faststart".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            options.output_path.clone(),
+        ]);
+
+        let res = run_ffmpeg_pass(&app, &state, pass2_args, trim_duration, 2, 2).await;
+        let _ = std::fs::remove_file(format!("{pass_log_str}-0.log"));
+        let _ = std::fs::remove_file(format!("{pass_log_str}-0.log.mbtree"));
+        res?;
+    } else {
+        // 1-pass fast mode
+        let mut single_args = vec![
+            "-y".into(),
+            "-ss".into(),
+            start_str,
+            "-to".into(),
+            end_str,
+            "-i".into(),
+            options.input_path.clone(),
+            "-vf".into(),
+            vf,
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "fast".into(),
+            "-b:v".into(),
+            vb_str.clone(),
+            "-maxrate".into(),
+            format!("{}k", (plan.video_bitrate_kbps as f64 * 1.25).round() as u32),
+            "-bufsize".into(),
+            format!("{}k", plan.video_bitrate_kbps * 2),
+        ];
+
+        if plan.audio_bitrate_kbps == 0 {
+            single_args.push("-an".into());
+        } else {
+            single_args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                format!("{}k", plan.audio_bitrate_kbps),
+            ]);
+        }
+
+        single_args.extend([
+            "-movflags".into(),
+            "+faststart".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            options.output_path.clone(),
+        ]);
+
+        run_ffmpeg_pass(&app, &state, single_args, trim_duration, 1, 1).await?;
+    }
+
+    let final_size_bytes = std::fs::metadata(&options.output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    Ok(CompressResult {
+        output_path: options.output_path,
+        final_size_bytes,
+        video_bitrate_kbps: plan.video_bitrate_kbps,
+        target_height: plan.max_height.min(options.src_height),
+    })
+}

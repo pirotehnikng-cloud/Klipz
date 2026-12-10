@@ -1,0 +1,538 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import {
+  Film,
+  FolderOpen,
+  Scissors,
+  Sparkles,
+  Upload,
+  Volume2,
+  VolumeX,
+  X,
+  CheckCircle2,
+  Zap,
+  Target,
+} from "lucide-react";
+
+interface VideoMetadata {
+  path: string;
+  filename: string;
+  duration: number;
+  width: number;
+  height: number;
+  fps: number;
+  has_audio: boolean;
+  size_bytes: number;
+}
+
+interface ProgressPayload {
+  phase: number;
+  total_phases: number;
+  percent: number;
+}
+
+interface CompressResult {
+  output_path: string;
+  final_size_bytes: number;
+  video_bitrate_kbps: number;
+  target_height: number;
+}
+
+const PRESETS = [10, 25, 50];
+
+function formatTime(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  const tenths = Math.floor((seconds % 1) * 10);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+function formatMB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+}
+
+export default function App() {
+  const [video, setVideo] = useState<VideoMetadata | null>(null);
+  const [startTime, setStartTime] = useState(0);
+  const [endTime, setEndTime] = useState(0);
+  const [targetSizeMb, setTargetSizeMb] = useState<number>(25);
+  const [customSize, setCustomSize] = useState<string>("25");
+  const [isCustom, setIsCustom] = useState(false);
+  const [mute, setMute] = useState(false);
+  const [twoPass, setTwoPass] = useState(true);
+  const [isDragging, setIsDragging] = useState(false);
+  const [loadingProbe, setLoadingProbe] = useState(false);
+  const [compressing, setCompressing] = useState(false);
+  const [progress, setProgress] = useState<ProgressPayload | null>(null);
+  const [result, setResult] = useState<CompressResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  const loadVideoFile = async (filePath: string) => {
+    setError(null);
+    setResult(null);
+    setLoadingProbe(true);
+    try {
+      const meta = await invoke<VideoMetadata>("probe_video", { path: filePath });
+      setVideo(meta);
+      setStartTime(0);
+      setEndTime(meta.duration);
+      setMute(!meta.has_audio);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoadingProbe(false);
+    }
+  };
+
+  useEffect(() => {
+    let unlistenDrop: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
+
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "over") {
+          setIsDragging(true);
+        } else if (event.payload.type === "drop") {
+          setIsDragging(false);
+          const first = event.payload.paths?.[0];
+          if (first) {
+            void loadVideoFile(first);
+          }
+        } else {
+          setIsDragging(false);
+        }
+      })
+      .then((fn) => {
+        unlistenDrop = fn;
+      });
+
+    listen<ProgressPayload>("compression-progress", (event) => {
+      setProgress(event.payload);
+    }).then((fn) => {
+      unlistenProgress = fn;
+    });
+
+    return () => {
+      unlistenDrop?.();
+      unlistenProgress?.();
+    };
+  }, []);
+
+  const handleSelectFile = async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [
+        {
+          name: "Видео",
+          extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v"],
+        },
+      ],
+    });
+    if (typeof selected === "string") {
+      await loadVideoFile(selected);
+    }
+  };
+
+  const trimDuration = Math.max(0.5, endTime - startTime);
+
+  const estimate = useMemo(() => {
+    if (!video) return null;
+    const targetKb = targetSizeMb * 8192;
+    const totalKbps = (targetKb * 0.93) / trimDuration;
+    const audioKbps = mute || !video.has_audio ? 0 : totalKbps > 1500 ? 128 : 96;
+    const videoKbps = Math.max(120, Math.round(totalKbps - audioKbps));
+    const maxHeight =
+      videoKbps > 2500
+        ? Math.min(1080, video.height)
+        : videoKbps >= 1000
+          ? Math.min(720, video.height)
+          : Math.min(480, video.height);
+    return { videoKbps, maxHeight };
+  }, [video, targetSizeMb, trimDuration, mute]);
+
+  const handleStartCompression = async () => {
+    if (!video) return;
+    setError(null);
+    setResult(null);
+
+    const baseName = video.filename.replace(/\.[^.]+$/, "");
+    const defaultName = `${baseName}_klipz_${targetSizeMb}MB.mp4`;
+
+    const outputPath = await save({
+      defaultPath: defaultName,
+      filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+    });
+    if (!outputPath) return;
+
+    setCompressing(true);
+    setProgress({ phase: 1, total_phases: twoPass ? 2 : 1, percent: 0 });
+
+    try {
+      const res = await invoke<CompressResult>("compress_video", {
+        options: {
+          input_path: video.path,
+          output_path: outputPath,
+          start_time: startTime,
+          end_time: endTime,
+          target_size_mb: targetSizeMb,
+          mute,
+          two_pass: twoPass,
+          has_audio: video.has_audio,
+          src_width: video.width,
+          src_height: video.height,
+          src_fps: video.fps,
+        },
+      });
+      setResult(res);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setCompressing(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    await invoke("cancel_compression");
+  };
+
+  const overallPercent = useMemo(() => {
+    if (!progress) return 0;
+    if (progress.total_phases === 2) {
+      return progress.phase === 1
+        ? progress.percent * 0.35
+        : 35 + progress.percent * 0.65;
+    }
+    return progress.percent;
+  }, [progress]);
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
+      {/* Header */}
+      <header className="border-b border-zinc-800/80 px-6 py-3.5 flex items-center justify-between bg-zinc-950/80 backdrop-blur">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-lg shadow-emerald-500/20">
+            <Scissors className="w-4 h-4 text-zinc-950 stroke-[2.5]" />
+          </div>
+          <div>
+            <h1 className="text-base font-semibold tracking-tight leading-none">
+              Klipz
+            </h1>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              Обрезка и сжатие точно под размер
+            </p>
+          </div>
+        </div>
+
+        {video && (
+          <button
+            onClick={handleSelectFile}
+            disabled={compressing}
+            className="text-xs px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 transition cursor-pointer disabled:opacity-40"
+          >
+            Выбрать другое видео
+          </button>
+        )}
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 p-6 flex flex-col gap-5 max-w-4xl w-full mx-auto">
+        {!video ? (
+          <div
+            onClick={handleSelectFile}
+            className={`flex-1 min-h-[380px] rounded-2xl border-2 border-dashed transition flex flex-col items-center justify-center gap-4 cursor-pointer p-8 ${
+              isDragging
+                ? "border-emerald-400 bg-emerald-500/10"
+                : "border-zinc-800 bg-zinc-900/40 hover:border-zinc-700 hover:bg-zinc-900/70"
+            }`}
+          >
+            <div className="w-16 h-16 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-center text-emerald-400">
+              <Upload className="w-7 h-7" />
+            </div>
+            <div className="text-center">
+              <p className="text-base font-medium text-zinc-200">
+                {loadingProbe
+                  ? "Анализирую видео..."
+                  : "Перетащите видео сюда или нажмите для выбора"}
+              </p>
+              <p className="text-xs text-zinc-500 mt-1.5">
+                MP4, MOV, MKV, AVI, WebM — локально, без облака
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            {/* Left: Player + Timeline */}
+            <div className="lg:col-span-7 flex flex-col gap-3">
+              <div className="rounded-xl overflow-hidden bg-black border border-zinc-800 aspect-video flex items-center justify-center">
+                <video
+                  ref={videoRef}
+                  src={convertFileSrc(video.path)}
+                  controls
+                  muted={mute}
+                  className="w-full h-full object-contain"
+                />
+              </div>
+
+              {/* Trim Timeline */}
+              <div className="rounded-xl bg-zinc-900/70 border border-zinc-800 p-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-zinc-400 flex items-center gap-1.5">
+                    <Film className="w-3.5 h-3.5 text-emerald-400" />
+                    {video.filename} ({formatMB(video.size_bytes)})
+                  </span>
+                  <span className="font-mono text-emerald-400">
+                    Отрезок: {formatTime(trimDuration)}
+                  </span>
+                </div>
+
+                {/* Dual range slider */}
+                <div className="relative h-7 flex items-center">
+                  <div className="absolute inset-x-0 h-2 bg-zinc-800 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500/40"
+                      style={{
+                        marginLeft: `${(startTime / video.duration) * 100}%`,
+                        width: `${((endTime - startTime) / video.duration) * 100}%`,
+                      }}
+                    />
+                  </div>
+
+                  <input
+                    type="range"
+                    min={0}
+                    max={video.duration}
+                    step={0.1}
+                    value={startTime}
+                    disabled={compressing}
+                    onChange={(e) => {
+                      const val = Math.min(Number(e.target.value), endTime - 0.5);
+                      setStartTime(Math.max(0, val));
+                      if (videoRef.current) videoRef.current.currentTime = val;
+                    }}
+                    className="trim-slider absolute inset-x-0 w-full z-10"
+                  />
+                  <input
+                    type="range"
+                    min={0}
+                    max={video.duration}
+                    step={0.1}
+                    value={endTime}
+                    disabled={compressing}
+                    onChange={(e) => {
+                      const val = Math.max(Number(e.target.value), startTime + 0.5);
+                      setEndTime(Math.min(video.duration, val));
+                      if (videoRef.current) videoRef.current.currentTime = val;
+                    }}
+                    className="trim-slider absolute inset-x-0 w-full z-20"
+                  />
+                </div>
+
+                <div className="flex justify-between text-[11px] font-mono text-zinc-400">
+                  <span>От: {formatTime(startTime)}</span>
+                  <span>До: {formatTime(endTime)}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Right: Size presets & controls */}
+            <div className="lg:col-span-5 flex flex-col gap-4">
+              <div className="rounded-xl bg-zinc-900/70 border border-zinc-800 p-4 flex flex-col gap-4">
+                <div>
+                  <label className="text-xs font-medium text-zinc-300 block mb-2">
+                    Целевой размер файла
+                  </label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {PRESETS.map((mb) => (
+                      <button
+                        key={mb}
+                        disabled={compressing}
+                        onClick={() => {
+                          setIsCustom(false);
+                          setTargetSizeMb(mb);
+                        }}
+                        className={`py-2 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                          !isCustom && targetSizeMb === mb
+                            ? "bg-emerald-500/20 border-emerald-500 text-emerald-300"
+                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                        }`}
+                      >
+                        {mb} МБ
+                      </button>
+                    ))}
+                    <button
+                      disabled={compressing}
+                      onClick={() => {
+                        setIsCustom(true);
+                        const parsed = Number(customSize);
+                        if (parsed > 0) setTargetSizeMb(parsed);
+                      }}
+                      className={`py-2 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                        isCustom
+                          ? "bg-emerald-500/20 border-emerald-500 text-emerald-300"
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                      }`}
+                    >
+                      Свой
+                    </button>
+                  </div>
+
+                  {isCustom && (
+                    <div className="mt-2.5 flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={2000}
+                        step={1}
+                        disabled={compressing}
+                        value={customSize}
+                        onChange={(e) => {
+                          setCustomSize(e.target.value);
+                          const val = Number(e.target.value);
+                          if (val >= 1) setTargetSizeMb(val);
+                        }}
+                        className="w-full px-3 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
+                      />
+                      <span className="text-xs text-zinc-400 shrink-0">МБ</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Options */}
+                <div className="flex flex-col gap-2.5 pt-2 border-t border-zinc-800/80">
+                  <button
+                    type="button"
+                    disabled={compressing || !video.has_audio}
+                    onClick={() => setMute((m) => !m)}
+                    className="flex items-center justify-between px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="flex items-center gap-2 text-zinc-300">
+                      {mute ? (
+                        <VolumeX className="w-4 h-4 text-zinc-500" />
+                      ) : (
+                        <Volume2 className="w-4 h-4 text-emerald-400" />
+                      )}
+                      Без звука (больше битрейта картинке)
+                    </span>
+                    <span
+                      className={`w-8 h-4 rounded-full transition relative ${
+                        mute ? "bg-emerald-500" : "bg-zinc-700"
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-all ${
+                          mute ? "left-4.5" : "left-0.5"
+                        }`}
+                      />
+                    </span>
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={compressing}
+                      onClick={() => setTwoPass(true)}
+                      className={`px-3 py-2 rounded-lg border text-xs flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                        twoPass
+                          ? "bg-emerald-500/15 border-emerald-500/70 text-emerald-300"
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      <Target className="w-3.5 h-3.5" />
+                      Точный (2-pass)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={compressing}
+                      onClick={() => setTwoPass(false)}
+                      className={`px-3 py-2 rounded-lg border text-xs flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                        !twoPass
+                          ? "bg-emerald-500/15 border-emerald-500/70 text-emerald-300"
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      <Zap className="w-3.5 h-3.5" />
+                      Быстрый (1-pass)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live estimate */}
+                {estimate && (
+                  <div className="rounded-lg bg-zinc-950/80 border border-zinc-800/80 px-3 py-2 text-[11px] text-zinc-400 flex items-center justify-between">
+                    <span>План кодирования:</span>
+                    <span className="font-mono text-zinc-200">
+                      ~{estimate.videoKbps} kbps · {estimate.maxHeight}p
+                    </span>
+                  </div>
+                )}
+
+                {/* Action Button */}
+                {!compressing ? (
+                  <button
+                    onClick={handleStartCompression}
+                    className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-lg shadow-emerald-500/20"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    Сжать под {targetSizeMb} МБ
+                  </button>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-xs text-zinc-300">
+                      <span>
+                        {progress && progress.total_phases === 2
+                          ? `Проход ${progress.phase} из 2`
+                          : "Сжатие..."}
+                      </span>
+                      <span className="font-mono">{Math.round(overallPercent)}%</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-zinc-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-150"
+                        style={{ width: `${overallPercent}%` }}
+                      />
+                    </div>
+                    <button
+                      onClick={handleCancel}
+                      className="mt-1 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-300 flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" /> Отменить
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Result Banner */}
+              {result && (
+                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/40 p-4 flex flex-col gap-2.5">
+                  <div className="flex items-center gap-2 text-emerald-300 text-sm font-medium">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    Готово! Итоговый размер: {formatMB(result.final_size_bytes)}
+                  </div>
+                  <button
+                    onClick={() => revealItemInDir(result.output_path)}
+                    className="w-full py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-medium text-emerald-200 flex items-center justify-center gap-1.5 cursor-pointer transition"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Открыть в папке
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div className="rounded-xl bg-red-500/10 border border-red-500/40 px-4 py-3 text-xs text-red-300">
+            {error}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
