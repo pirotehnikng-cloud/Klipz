@@ -38,6 +38,7 @@ pub struct ProgressPayload {
     pub phase: u8,
     pub total_phases: u8,
     pub percent: f64,
+    pub speed: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -196,6 +197,17 @@ pub fn cancel_compression(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_ffmpeg_time(time_str: &str) -> Option<f64> {
+    let parts: Vec<&str> = time_str.trim().split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let s: f64 = parts[2].parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
 async fn run_ffmpeg_pass(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -218,13 +230,22 @@ async fn run_ffmpeg_pass(
 
     let mut stderr_tail = String::new();
     let mut exit_code: Option<i32> = None;
+    let mut last_speed: Option<String> = None;
 
     while let Some(event) = rx.recv().await {
         match event {
             CommandEvent::Stdout(line_bytes) => {
                 let line = String::from_utf8_lossy(&line_bytes);
                 for part in line.lines() {
-                    if let Some(us_str) = part.strip_prefix("out_time_ms=") {
+                    if let Some(spd) = part.strip_prefix("speed=") {
+                        let s = spd.trim();
+                        if s != "N/A" && !s.is_empty() {
+                            last_speed = Some(s.to_string());
+                        }
+                    } else if let Some(us_str) = part
+                        .strip_prefix("out_time_us=")
+                        .or_else(|| part.strip_prefix("out_time_ms="))
+                    {
                         if let Ok(us) = us_str.trim().parse::<f64>() {
                             let secs = us / 1_000_000.0;
                             let pct = ((secs / trim_duration.max(0.1)) * 100.0).clamp(0.0, 100.0);
@@ -234,6 +255,7 @@ async fn run_ffmpeg_pass(
                                     phase,
                                     total_phases,
                                     percent: pct,
+                                    speed: last_speed.clone(),
                                 },
                             );
                         }
@@ -242,6 +264,22 @@ async fn run_ffmpeg_pass(
             }
             CommandEvent::Stderr(err_bytes) => {
                 let text = String::from_utf8_lossy(&err_bytes);
+                if let Some(idx) = text.rfind("time=") {
+                    let after = &text[idx + 5..];
+                    let time_token = after.split_whitespace().next().unwrap_or("");
+                    if let Some(secs) = parse_ffmpeg_time(time_token) {
+                        let pct = ((secs / trim_duration.max(0.1)) * 100.0).clamp(0.0, 100.0);
+                        let _ = app.emit(
+                            "compression-progress",
+                            ProgressPayload {
+                                phase,
+                                total_phases,
+                                percent: pct,
+                                speed: last_speed.clone(),
+                            },
+                        );
+                    }
+                }
                 stderr_tail.push_str(&text);
                 if stderr_tail.len() > 2000 {
                     let split_at = stderr_tail.len() - 1500;
@@ -302,7 +340,7 @@ pub async fn compress_video(
     let vf = vf_parts.join(",");
 
     let start_str = format!("{:.3}", options.start_time);
-    let end_str = format!("{:.3}", options.end_time);
+    let dur_str = format!("{:.3}", trim_duration);
     let vb_str = format!("{}k", plan.video_bitrate_kbps);
 
     let pass_log_path = std::env::temp_dir().join(format!("klipz_pass_{}", std::process::id()));
@@ -312,19 +350,20 @@ pub async fn compress_video(
     if options.two_pass {
         // Pass 1
         let pass1_args = vec![
+            "-nostdin".into(),
             "-y".into(),
             "-ss".into(),
             start_str.clone(),
-            "-to".into(),
-            end_str.clone(),
             "-i".into(),
             options.input_path.clone(),
+            "-t".into(),
+            dur_str.clone(),
             "-vf".into(),
             vf.clone(),
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
-            "medium".into(),
+            "fast".into(),
             "-b:v".into(),
             vb_str.clone(),
             "-pass".into(),
@@ -333,7 +372,7 @@ pub async fn compress_video(
             pass_log_str.clone(),
             "-an".into(),
             "-f".into(),
-            "mp4".into(),
+            "null".into(),
             "-progress".into(),
             "pipe:1".into(),
             null_sink.into(),
@@ -343,19 +382,20 @@ pub async fn compress_video(
 
         // Pass 2
         let mut pass2_args = vec![
+            "-nostdin".into(),
             "-y".into(),
             "-ss".into(),
             start_str,
-            "-to".into(),
-            end_str,
             "-i".into(),
             options.input_path.clone(),
+            "-t".into(),
+            dur_str,
             "-vf".into(),
             vf,
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
-            "medium".into(),
+            "fast".into(),
             "-b:v".into(),
             vb_str,
             "-pass".into(),
@@ -390,13 +430,14 @@ pub async fn compress_video(
     } else {
         // 1-pass fast mode
         let mut single_args = vec![
+            "-nostdin".into(),
             "-y".into(),
             "-ss".into(),
             start_str,
-            "-to".into(),
-            end_str,
             "-i".into(),
             options.input_path.clone(),
+            "-t".into(),
+            dur_str,
             "-vf".into(),
             vf,
             "-c:v".into(),

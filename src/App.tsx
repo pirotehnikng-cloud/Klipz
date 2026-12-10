@@ -33,6 +33,7 @@ interface ProgressPayload {
   phase: number;
   total_phases: number;
   percent: number;
+  speed?: string | null;
 }
 
 interface CompressResult {
@@ -488,6 +489,7 @@ export default function App() {
                         {progress && progress.total_phases === 2
                           ? `Проход ${progress.phase} из 2`
                           : "Сжатие..."}
+                        {progress?.speed ? ` (${progress.speed})` : ""}
                       </span>
                       <span className="font-mono">{Math.round(overallPercent)}%</span>
                     </div>
