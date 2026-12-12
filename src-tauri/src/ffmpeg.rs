@@ -31,6 +31,20 @@ pub struct CompressOptions {
     pub src_width: u32,
     pub src_height: u32,
     pub src_fps: f64,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub hw_encoder: Option<String>,
+}
+
+fn default_mode() -> String {
+    "compress".to_string()
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct HwEncoderInfo {
+    pub encoder: String,
+    pub label: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -364,131 +378,244 @@ pub async fn compress_video(
     let pass_log_str = pass_log_path.to_string_lossy().to_string();
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-    if options.two_pass {
-        // Pass 1
-        let pass1_args = vec![
-            "-nostdin".into(),
-            "-y".into(),
-            "-ss".into(),
-            start_str.clone(),
-            "-i".into(),
-            options.input_path.clone(),
-            "-t".into(),
-            dur_str.clone(),
-            "-vf".into(),
-            vf.clone(),
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "fast".into(),
-            "-b:v".into(),
-            vb_str.clone(),
-            "-pass:v".into(),
-            "1".into(),
-            "-passlogfile:v".into(),
-            pass_log_str.clone(),
-            "-an".into(),
-            "-f".into(),
-            "null".into(),
-            "-progress".into(),
-            "pipe:1".into(),
-            null_sink.into(),
-        ];
+    match options.mode.as_str() {
+        "copy" => {
+            let mut copy_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                start_str,
+                "-i".into(),
+                options.input_path.clone(),
+                "-t".into(),
+                dur_str,
+                "-c:v".into(),
+                "copy".into(),
+            ];
+            if options.mute || !options.has_audio {
+                copy_args.push("-an".into());
+            } else {
+                copy_args.extend(["-c:a".into(), "copy".into()]);
+            }
+            copy_args.extend([
+                "-avoid_negative_ts".into(),
+                "make_zero".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                options.output_path.clone(),
+            ]);
+            run_ffmpeg_pass(&app, &state, copy_args, trim_duration, 1, 1).await?;
+        }
+        "gif" => {
+            let gif_filter =
+                "fps=12,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer";
+            let gif_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                start_str,
+                "-i".into(),
+                options.input_path.clone(),
+                "-t".into(),
+                dur_str,
+                "-vf".into(),
+                gif_filter.into(),
+                "-loop".into(),
+                "0".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                options.output_path.clone(),
+            ];
+            run_ffmpeg_pass(&app, &state, gif_args, trim_duration, 1, 1).await?;
+        }
+        "note" => {
+            let note_vf = "crop='min(iw,ih)':'min(iw,ih)',scale=640:640,fps=30";
+            let hw = options.hw_encoder.as_deref().unwrap_or("");
+            let use_hw = !hw.is_empty();
+            let mut note_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                start_str,
+                "-i".into(),
+                options.input_path.clone(),
+                "-t".into(),
+                dur_str,
+                "-vf".into(),
+                note_vf.into(),
+                "-c:v".into(),
+                if use_hw { hw.into() } else { "libx264".into() },
+            ];
+            if !use_hw {
+                note_args.extend(["-preset".into(), "fast".into()]);
+            } else if hw == "h264_nvenc" {
+                note_args.extend(["-preset".into(), "p4".into()]);
+            }
+            note_args.extend([
+                "-b:v".into(),
+                vb_str.clone(),
+                "-maxrate".into(),
+                format!("{}k", (plan.video_bitrate_kbps as f64 * 1.25).round() as u32),
+                "-bufsize".into(),
+                format!("{}k", plan.video_bitrate_kbps * 2),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]);
+            if plan.audio_bitrate_kbps == 0 {
+                note_args.push("-an".into());
+            } else {
+                note_args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{}k", plan.audio_bitrate_kbps),
+                ]);
+            }
+            note_args.extend([
+                "-movflags".into(),
+                "+faststart".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                options.output_path.clone(),
+            ]);
+            run_ffmpeg_pass(&app, &state, note_args, trim_duration, 1, 1).await?;
+        }
+        _ if options.two_pass && options.hw_encoder.is_none() => {
+            // Pass 1 (CPU libx264 2-pass)
+            let pass1_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                start_str.clone(),
+                "-i".into(),
+                options.input_path.clone(),
+                "-t".into(),
+                dur_str.clone(),
+                "-vf".into(),
+                vf.clone(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-b:v".into(),
+                vb_str.clone(),
+                "-pass:v".into(),
+                "1".into(),
+                "-passlogfile:v".into(),
+                pass_log_str.clone(),
+                "-an".into(),
+                "-f".into(),
+                "null".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                null_sink.into(),
+            ];
 
-        run_ffmpeg_pass(&app, &state, pass1_args, trim_duration, 1, 2).await?;
+            run_ffmpeg_pass(&app, &state, pass1_args, trim_duration, 1, 2).await?;
 
-        // Pass 2
-        let mut pass2_args = vec![
-            "-nostdin".into(),
-            "-y".into(),
-            "-ss".into(),
-            start_str,
-            "-i".into(),
-            options.input_path.clone(),
-            "-t".into(),
-            dur_str,
-            "-vf".into(),
-            vf,
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "fast".into(),
-            "-b:v".into(),
-            vb_str,
-            "-pass:v".into(),
-            "2".into(),
-            "-passlogfile:v".into(),
-            pass_log_str.clone(),
-        ];
+            // Pass 2
+            let mut pass2_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                start_str,
+                "-i".into(),
+                options.input_path.clone(),
+                "-t".into(),
+                dur_str,
+                "-vf".into(),
+                vf,
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-b:v".into(),
+                vb_str,
+                "-pass:v".into(),
+                "2".into(),
+                "-passlogfile:v".into(),
+                pass_log_str.clone(),
+            ];
 
-        if plan.audio_bitrate_kbps == 0 {
-            pass2_args.push("-an".into());
-        } else {
+            if plan.audio_bitrate_kbps == 0 {
+                pass2_args.push("-an".into());
+            } else {
+                pass2_args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{}k", plan.audio_bitrate_kbps),
+                ]);
+            }
+
             pass2_args.extend([
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                format!("{}k", plan.audio_bitrate_kbps),
+                "-movflags".into(),
+                "+faststart".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                options.output_path.clone(),
             ]);
+
+            let res = run_ffmpeg_pass(&app, &state, pass2_args, trim_duration, 2, 2).await;
+            let _ = std::fs::remove_file(format!("{pass_log_str}-0.log"));
+            let _ = std::fs::remove_file(format!("{pass_log_str}-0.log.mbtree"));
+            res?;
         }
-
-        pass2_args.extend([
-            "-movflags".into(),
-            "+faststart".into(),
-            "-progress".into(),
-            "pipe:1".into(),
-            options.output_path.clone(),
-        ]);
-
-        let res = run_ffmpeg_pass(&app, &state, pass2_args, trim_duration, 2, 2).await;
-        let _ = std::fs::remove_file(format!("{pass_log_str}-0.log"));
-        let _ = std::fs::remove_file(format!("{pass_log_str}-0.log.mbtree"));
-        res?;
-    } else {
-        // 1-pass fast mode
-        let mut single_args = vec![
-            "-nostdin".into(),
-            "-y".into(),
-            "-ss".into(),
-            start_str,
-            "-i".into(),
-            options.input_path.clone(),
-            "-t".into(),
-            dur_str,
-            "-vf".into(),
-            vf,
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "fast".into(),
-            "-b:v".into(),
-            vb_str.clone(),
-            "-maxrate".into(),
-            format!("{}k", (plan.video_bitrate_kbps as f64 * 1.25).round() as u32),
-            "-bufsize".into(),
-            format!("{}k", plan.video_bitrate_kbps * 2),
-        ];
-
-        if plan.audio_bitrate_kbps == 0 {
-            single_args.push("-an".into());
-        } else {
+        _ => {
+            // 1-pass fast mode (CPU or HW encoder)
+            let hw = options.hw_encoder.as_deref().unwrap_or("");
+            let use_hw = !hw.is_empty();
+            let mut single_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                start_str,
+                "-i".into(),
+                options.input_path.clone(),
+                "-t".into(),
+                dur_str,
+                "-vf".into(),
+                vf,
+                "-c:v".into(),
+                if use_hw { hw.into() } else { "libx264".into() },
+            ];
+            if !use_hw {
+                single_args.extend(["-preset".into(), "fast".into()]);
+            } else if hw == "h264_nvenc" {
+                single_args.extend(["-preset".into(), "p4".into()]);
+            }
             single_args.extend([
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                format!("{}k", plan.audio_bitrate_kbps),
+                "-b:v".into(),
+                vb_str.clone(),
+                "-maxrate".into(),
+                format!("{}k", (plan.video_bitrate_kbps as f64 * 1.25).round() as u32),
+                "-bufsize".into(),
+                format!("{}k", plan.video_bitrate_kbps * 2),
             ]);
+
+            if plan.audio_bitrate_kbps == 0 {
+                single_args.push("-an".into());
+            } else {
+                single_args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{}k", plan.audio_bitrate_kbps),
+                ]);
+            }
+
+            single_args.extend([
+                "-movflags".into(),
+                "+faststart".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                options.output_path.clone(),
+            ]);
+
+            run_ffmpeg_pass(&app, &state, single_args, trim_duration, 1, 1).await?;
         }
-
-        single_args.extend([
-            "-movflags".into(),
-            "+faststart".into(),
-            "-progress".into(),
-            "pipe:1".into(),
-            options.output_path.clone(),
-        ]);
-
-        run_ffmpeg_pass(&app, &state, single_args, trim_duration, 1, 1).await?;
     }
 
     let final_size_bytes = std::fs::metadata(&options.output_path)
@@ -504,7 +631,44 @@ pub async fn compress_video(
 }
 
 #[tauri::command]
-pub fn resolve_output_next_to_source(input_path: String, target_size_mb: f64) -> String {
+pub async fn detect_hw_encoder(app: AppHandle) -> Result<Option<HwEncoderInfo>, String> {
+    let output = app
+        .shell()
+        .sidecar("ffmpeg")
+        .map_err(|e| format!("Failed to create ffmpeg sidecar: {e}"))?
+        .args(["-nostdin", "-hide_banner", "-encoders"])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to query ffmpeg encoders: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let candidates: &[(&str, &str)] = if cfg!(target_os = "macos") {
+        &[("h264_videotoolbox", "VideoToolbox (GPU)")]
+    } else {
+        &[
+            ("h264_nvenc", "NVENC (NVIDIA GPU)"),
+            ("h264_amf", "AMF (AMD GPU)"),
+            ("h264_qsv", "QSV (Intel GPU)"),
+        ]
+    };
+
+    for (enc, label) in candidates {
+        if stdout.contains(enc) {
+            return Ok(Some(HwEncoderInfo {
+                encoder: (*enc).to_string(),
+                label: (*label).to_string(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub fn resolve_output_next_to_source(
+    input_path: String,
+    target_size_mb: f64,
+    mode: Option<String>,
+) -> String {
     let input = PathBuf::from(&input_path);
     let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
     let stem = input
@@ -517,10 +681,17 @@ pub fn resolve_output_next_to_source(input_path: String, target_size_mb: f64) ->
         format!("{target_size_mb:.1}")
     };
 
-    let mut candidate = parent.join(format!("{stem}_klipz_{size_label}MB.mp4"));
+    let (suffix, ext) = match mode.as_deref() {
+        Some("copy") => ("klipz_trim".to_string(), "mp4"),
+        Some("note") => ("klipz_circle".to_string(), "mp4"),
+        Some("gif") => ("klipz".to_string(), "gif"),
+        _ => (format!("klipz_{size_label}MB"), "mp4"),
+    };
+
+    let mut candidate = parent.join(format!("{stem}_{suffix}.{ext}"));
     let mut counter = 2u32;
     while candidate.exists() && counter < 1000 {
-        candidate = parent.join(format!("{stem}_klipz_{size_label}MB_{counter}.mp4"));
+        candidate = parent.join(format!("{stem}_{suffix}_{counter}.{ext}"));
         counter += 1;
     }
     candidate.to_string_lossy().to_string()

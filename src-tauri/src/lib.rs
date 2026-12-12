@@ -28,6 +28,7 @@ pub fn run() {
             ffmpeg::probe_video,
             ffmpeg::compress_video,
             ffmpeg::cancel_compression,
+            ffmpeg::detect_hw_encoder,
             ffmpeg::resolve_output_next_to_source,
             ffmpeg::extract_preview_frame
         ])
