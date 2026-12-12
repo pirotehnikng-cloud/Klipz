@@ -3,6 +3,14 @@
   <h1>Klipz</h1>
   <p><strong>Compact desktop video trimmer & compressor to exact file size.</strong><br/>Компактный сжиматель и обрезатель видео «под размер» на <strong>Rust + Tauri v2 + FFmpeg</strong>.</p>
   <p>
+    <a href="https://github.com/pirotehnikng-cloud/Klipz/releases">
+      <img src="https://img.shields.io/github/v/release/pirotehnikng-cloud/Klipz?style=flat-square&color=0d9488&label=release" alt="Latest release" />
+    </a>
+    <a href="https://github.com/pirotehnikng-cloud/Klipz/releases">
+      <img src="https://img.shields.io/github/downloads/pirotehnikng-cloud/Klipz/total?style=flat-square&color=10b981&label=downloads" alt="Total downloads" />
+    </a>
+  </p>
+  <p>
     <a href="https://github.com/pirotehnikng-cloud/Klipz/releases"><strong>Download / Скачать</strong></a>
     ·
     <a href="https://github.com/pirotehnikng-cloud/Klipz/actions"><strong>CI Builds</strong></a>
