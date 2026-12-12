@@ -39,6 +39,7 @@ pub struct ProgressPayload {
     pub total_phases: u8,
     pub percent: f64,
     pub speed: Option<String>,
+    pub eta_seconds: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -231,6 +232,20 @@ async fn run_ffmpeg_pass(
     let mut stderr_tail = String::new();
     let mut exit_code: Option<i32> = None;
     let mut last_speed: Option<String> = None;
+    let pass_started = std::time::Instant::now();
+
+    let compute_eta = |pct: f64| -> Option<u64> {
+        if pct < 1.5 {
+            return None;
+        }
+        let elapsed = pass_started.elapsed().as_secs_f64();
+        let remaining = elapsed * ((100.0 - pct) / pct);
+        if remaining.is_finite() && remaining >= 0.0 {
+            Some(remaining.round() as u64)
+        } else {
+            None
+        }
+    };
 
     while let Some(event) = rx.recv().await {
         match event {
@@ -256,6 +271,7 @@ async fn run_ffmpeg_pass(
                                     total_phases,
                                     percent: pct,
                                     speed: last_speed.clone(),
+                                    eta_seconds: compute_eta(pct),
                                 },
                             );
                         }
@@ -276,6 +292,7 @@ async fn run_ffmpeg_pass(
                                 total_phases,
                                 percent: pct,
                                 speed: last_speed.clone(),
+                                eta_seconds: compute_eta(pct),
                             },
                         );
                     }
@@ -484,4 +501,71 @@ pub async fn compress_video(
         video_bitrate_kbps: plan.video_bitrate_kbps,
         target_height: plan.max_height.min(options.src_height),
     })
+}
+
+#[tauri::command]
+pub fn resolve_output_next_to_source(input_path: String, target_size_mb: f64) -> String {
+    let input = PathBuf::from(&input_path);
+    let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video".to_string());
+    let size_label = if (target_size_mb.fract()).abs() < 0.01 {
+        format!("{}", target_size_mb.round() as u32)
+    } else {
+        format!("{target_size_mb:.1}")
+    };
+
+    let mut candidate = parent.join(format!("{stem}_klipz_{size_label}MB.mp4"));
+    let mut counter = 2u32;
+    while candidate.exists() && counter < 1000 {
+        candidate = parent.join(format!("{stem}_klipz_{size_label}MB_{counter}.mp4"));
+        counter += 1;
+    }
+    candidate.to_string_lossy().to_string()
+}
+
+#[tauri::command]
+pub async fn extract_preview_frame(
+    app: AppHandle,
+    path: String,
+    time_seconds: f64,
+) -> Result<String, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!("klipz_preview_{}_{}.jpg", std::process::id(), stamp));
+    let out_str = out_path.to_string_lossy().to_string();
+    let t_str = format!("{:.2}", time_seconds.max(0.0));
+
+    let output = app
+        .shell()
+        .sidecar("ffmpeg")
+        .map_err(|e| format!("Failed to create ffmpeg sidecar: {e}"))?
+        .args([
+            "-nostdin",
+            "-y",
+            "-ss",
+            &t_str,
+            "-i",
+            &path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(960,iw)':-2",
+            "-q:v",
+            "4",
+            &out_str,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to extract preview frame: {e}"))?;
+
+    if !output.status.success() || !out_path.exists() {
+        return Err("Could not extract preview frame".to_string());
+    }
+
+    Ok(out_str)
 }

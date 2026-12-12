@@ -5,17 +5,19 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
   Film,
   FolderOpen,
   Scissors,
   Sparkles,
+  Target,
   Upload,
   Volume2,
   VolumeX,
   X,
-  CheckCircle2,
   Zap,
-  Target,
 } from "lucide-react";
 
 interface VideoMetadata {
@@ -34,6 +36,7 @@ interface ProgressPayload {
   total_phases: number;
   percent: number;
   speed?: string | null;
+  eta_seconds?: number | null;
 }
 
 interface CompressResult {
@@ -46,10 +49,36 @@ interface CompressResult {
 const PRESETS = [10, 25, 50];
 
 function formatTime(seconds: number): string {
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  const tenths = Math.floor((seconds % 1) * 10);
+  const safe = Math.max(0, seconds);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const tenths = Math.floor((safe % 1) * 10);
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+  }
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+function parseTimeInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(",", ".");
+  if (!cleaned) return null;
+  if (/^\d+(\.\d+)?$/.test(cleaned)) {
+    const val = Number(cleaned);
+    return Number.isFinite(val) ? val : null;
+  }
+  const parts = cleaned.split(":").map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return null;
+}
+
+function formatEta(seconds: number): string {
+  if (seconds < 60) return `~${seconds}с`;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `~${mins}м ${String(secs).padStart(2, "0")}с`;
 }
 
 function formatMB(bytes: number): string {
@@ -60,29 +89,68 @@ export default function App() {
   const [video, setVideo] = useState<VideoMetadata | null>(null);
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(0);
+  const [startInput, setStartInput] = useState("00:00.0");
+  const [endInput, setEndInput] = useState("00:00.0");
   const [targetSizeMb, setTargetSizeMb] = useState<number>(25);
   const [customSize, setCustomSize] = useState<string>("25");
   const [isCustom, setIsCustom] = useState(false);
   const [mute, setMute] = useState(false);
   const [twoPass, setTwoPass] = useState(true);
+  const [saveNextToSource, setSaveNextToSource] = useState(true);
   const [isDragging, setIsDragging] = useState(false);
   const [loadingProbe, setLoadingProbe] = useState(false);
   const [compressing, setCompressing] = useState(false);
   const [progress, setProgress] = useState<ProgressPayload | null>(null);
   const [result, setResult] = useState<CompressResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [playerError, setPlayerError] = useState(false);
+  const [previewFramePath, setPreviewFramePath] = useState<string | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  const applyStartTime = (val: number, maxDur: number, currentEnd: number) => {
+    const clamped = Math.max(0, Math.min(val, Math.min(maxDur, currentEnd - 0.5)));
+    setStartTime(clamped);
+    setStartInput(formatTime(clamped));
+    if (videoRef.current && !playerError) videoRef.current.currentTime = clamped;
+  };
+
+  const applyEndTime = (val: number, maxDur: number, currentStart: number) => {
+    const clamped = Math.min(maxDur, Math.max(val, currentStart + 0.5));
+    setEndTime(clamped);
+    setEndInput(formatTime(clamped));
+    if (videoRef.current && !playerError) videoRef.current.currentTime = clamped;
+  };
+
+  const loadPreviewFrame = async (path: string, timeSeconds: number) => {
+    setLoadingPreview(true);
+    try {
+      const framePath = await invoke<string>("extract_preview_frame", {
+        path,
+        timeSeconds,
+      });
+      setPreviewFramePath(framePath);
+    } catch {
+      setPreviewFramePath(null);
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
 
   const loadVideoFile = async (filePath: string) => {
     setError(null);
     setResult(null);
+    setPlayerError(false);
+    setPreviewFramePath(null);
     setLoadingProbe(true);
     try {
       const meta = await invoke<VideoMetadata>("probe_video", { path: filePath });
       setVideo(meta);
       setStartTime(0);
       setEndTime(meta.duration);
+      setStartInput(formatTime(0));
+      setEndInput(formatTime(meta.duration));
       setMute(!meta.has_audio);
     } catch (err) {
       setError(String(err));
@@ -154,7 +222,8 @@ export default function App() {
         : videoKbps >= 1000
           ? Math.min(720, video.height)
           : Math.min(480, video.height);
-    return { videoKbps, maxHeight };
+    const lowQualityWarning = videoKbps < 450;
+    return { videoKbps, maxHeight, lowQualityWarning };
   }, [video, targetSizeMb, trimDuration, mute]);
 
   const handleStartCompression = async () => {
@@ -162,17 +231,31 @@ export default function App() {
     setError(null);
     setResult(null);
 
-    const baseName = video.filename.replace(/\.[^.]+$/, "");
-    const defaultName = `${baseName}_klipz_${targetSizeMb}MB.mp4`;
+    let outputPath: string | null = null;
+    if (saveNextToSource) {
+      outputPath = await invoke<string>("resolve_output_next_to_source", {
+        inputPath: video.path,
+        targetSizeMb,
+      });
+    } else {
+      const baseName = video.filename.replace(/\.[^.]+$/, "");
+      const defaultName = `${baseName}_klipz_${targetSizeMb}MB.mp4`;
+      outputPath = await save({
+        defaultPath: defaultName,
+        filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+      });
+    }
 
-    const outputPath = await save({
-      defaultPath: defaultName,
-      filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
-    });
     if (!outputPath) return;
 
     setCompressing(true);
-    setProgress({ phase: 1, total_phases: twoPass ? 2 : 1, percent: 0 });
+    setProgress({
+      phase: 1,
+      total_phases: twoPass ? 2 : 1,
+      percent: 0,
+      speed: null,
+      eta_seconds: null,
+    });
 
     try {
       const res = await invoke<CompressResult>("compress_video", {
@@ -270,24 +353,72 @@ export default function App() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Left: Player + Timeline */}
             <div className="lg:col-span-7 flex flex-col gap-3">
-              <div className="rounded-xl overflow-hidden bg-black border border-zinc-800 aspect-video flex items-center justify-center">
-                <video
-                  ref={videoRef}
-                  src={convertFileSrc(video.path)}
-                  controls
-                  muted={mute}
-                  className="w-full h-full object-contain"
-                />
+              <div className="rounded-xl overflow-hidden bg-black border border-zinc-800 aspect-video flex items-center justify-center relative">
+                {!playerError ? (
+                  <video
+                    ref={videoRef}
+                    src={convertFileSrc(video.path)}
+                    controls
+                    muted={mute}
+                    onError={() => {
+                      setPlayerError(true);
+                      void loadPreviewFrame(video.path, startTime);
+                    }}
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center bg-zinc-950 relative">
+                    {previewFramePath ? (
+                      <img
+                        src={convertFileSrc(previewFramePath)}
+                        alt="Превью кадра"
+                        className="w-full h-full object-contain"
+                      />
+                    ) : (
+                      <div className="flex flex-col items-center gap-2 text-zinc-500 text-xs">
+                        <Film className="w-8 h-8" />
+                        <span>
+                          {loadingPreview
+                            ? "Загружаю превью-кадр..."
+                            : "Формат не поддерживается встроенным плеером"}
+                        </span>
+                      </div>
+                    )}
+                    <div className="absolute bottom-2 inset-x-2 flex items-center justify-between gap-2 bg-zinc-950/85 backdrop-blur border border-zinc-800 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-300">
+                      <span>Превью-кадр (сжатие работает штатно)</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void loadPreviewFrame(video.path, startTime)}
+                          className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Camera className="w-3 h-3" />
+                          От
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void loadPreviewFrame(video.path, endTime)}
+                          className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Camera className="w-3 h-3" />
+                          До
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Trim Timeline */}
               <div className="rounded-xl bg-zinc-900/70 border border-zinc-800 p-4 flex flex-col gap-3">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-zinc-400 flex items-center gap-1.5">
-                    <Film className="w-3.5 h-3.5 text-emerald-400" />
-                    {video.filename} ({formatMB(video.size_bytes)})
+                <div className="flex items-center justify-between text-xs gap-2">
+                  <span className="text-zinc-400 flex items-center gap-1.5 truncate">
+                    <Film className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="truncate">
+                      {video.filename} ({formatMB(video.size_bytes)})
+                    </span>
                   </span>
-                  <span className="font-mono text-emerald-400">
+                  <span className="font-mono text-emerald-400 shrink-0">
                     Отрезок: {formatTime(trimDuration)}
                   </span>
                 </div>
@@ -311,11 +442,9 @@ export default function App() {
                     step={0.1}
                     value={startTime}
                     disabled={compressing}
-                    onChange={(e) => {
-                      const val = Math.min(Number(e.target.value), endTime - 0.5);
-                      setStartTime(Math.max(0, val));
-                      if (videoRef.current) videoRef.current.currentTime = val;
-                    }}
+                    onChange={(e) =>
+                      applyStartTime(Number(e.target.value), video.duration, endTime)
+                    }
                     className="trim-slider absolute inset-x-0 w-full z-10"
                   />
                   <input
@@ -325,18 +454,100 @@ export default function App() {
                     step={0.1}
                     value={endTime}
                     disabled={compressing}
-                    onChange={(e) => {
-                      const val = Math.max(Number(e.target.value), startTime + 0.5);
-                      setEndTime(Math.min(video.duration, val));
-                      if (videoRef.current) videoRef.current.currentTime = val;
-                    }}
+                    onChange={(e) =>
+                      applyEndTime(Number(e.target.value), video.duration, startTime)
+                    }
                     className="trim-slider absolute inset-x-0 w-full z-20"
                   />
                 </div>
 
-                <div className="flex justify-between text-[11px] font-mono text-zinc-400">
-                  <span>От: {formatTime(startTime)}</span>
-                  <span>До: {formatTime(endTime)}</span>
+                {/* Exact timestamp inputs + snap buttons */}
+                <div className="grid grid-cols-2 gap-2.5 text-[11px]">
+                  <div className="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1">
+                    <span className="text-zinc-500 shrink-0">От:</span>
+                    <input
+                      type="text"
+                      disabled={compressing}
+                      value={startInput}
+                      onChange={(e) => setStartInput(e.target.value)}
+                      onBlur={() => {
+                        const parsed = parseTimeInput(startInput);
+                        if (parsed !== null) {
+                          applyStartTime(parsed, video.duration, endTime);
+                        } else {
+                          setStartInput(formatTime(startTime));
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          const parsed = parseTimeInput(startInput);
+                          if (parsed !== null) {
+                            applyStartTime(parsed, video.duration, endTime);
+                          } else {
+                            setStartInput(formatTime(startTime));
+                          }
+                        }
+                      }}
+                      className="w-full bg-transparent font-mono text-zinc-200 focus:outline-none"
+                    />
+                    {!playerError && (
+                      <button
+                        type="button"
+                        disabled={compressing}
+                        onClick={() => {
+                          const t = videoRef.current?.currentTime ?? startTime;
+                          applyStartTime(t, video.duration, endTime);
+                        }}
+                        title="Взять текущее время плеера"
+                        className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 shrink-0 cursor-pointer"
+                      >
+                        Отсюда
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1">
+                    <span className="text-zinc-500 shrink-0">До:</span>
+                    <input
+                      type="text"
+                      disabled={compressing}
+                      value={endInput}
+                      onChange={(e) => setEndInput(e.target.value)}
+                      onBlur={() => {
+                        const parsed = parseTimeInput(endInput);
+                        if (parsed !== null) {
+                          applyEndTime(parsed, video.duration, startTime);
+                        } else {
+                          setEndInput(formatTime(endTime));
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          const parsed = parseTimeInput(endInput);
+                          if (parsed !== null) {
+                            applyEndTime(parsed, video.duration, startTime);
+                          } else {
+                            setEndInput(formatTime(endTime));
+                          }
+                        }
+                      }}
+                      className="w-full bg-transparent font-mono text-zinc-200 focus:outline-none"
+                    />
+                    {!playerError && (
+                      <button
+                        type="button"
+                        disabled={compressing}
+                        onClick={() => {
+                          const t = videoRef.current?.currentTime ?? endTime;
+                          applyEndTime(t, video.duration, startTime);
+                        }}
+                        title="Взять текущее время плеера"
+                        className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 shrink-0 cursor-pointer"
+                      >
+                        Досюда
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -421,13 +632,36 @@ export default function App() {
                       Без звука (больше битрейта картинке)
                     </span>
                     <span
-                      className={`w-8 h-4 rounded-full transition relative ${
+                      className={`w-8 h-4 rounded-full transition relative shrink-0 ${
                         mute ? "bg-emerald-500" : "bg-zinc-700"
                       }`}
                     >
                       <span
                         className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-all ${
                           mute ? "left-4.5" : "left-0.5"
+                        }`}
+                      />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={compressing}
+                    onClick={() => setSaveNextToSource((v) => !v)}
+                    className="flex items-center justify-between px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="flex items-center gap-2 text-zinc-300">
+                      <FolderOpen className="w-4 h-4 text-emerald-400" />
+                      Сохранять рядом с исходником
+                    </span>
+                    <span
+                      className={`w-8 h-4 rounded-full transition relative shrink-0 ${
+                        saveNextToSource ? "bg-emerald-500" : "bg-zinc-700"
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-all ${
+                          saveNextToSource ? "left-4.5" : "left-0.5"
                         }`}
                       />
                     </span>
@@ -465,11 +699,22 @@ export default function App() {
 
                 {/* Live estimate */}
                 {estimate && (
-                  <div className="rounded-lg bg-zinc-950/80 border border-zinc-800/80 px-3 py-2 text-[11px] text-zinc-400 flex items-center justify-between">
-                    <span>План кодирования:</span>
-                    <span className="font-mono text-zinc-200">
-                      ~{estimate.videoKbps} kbps · {estimate.maxHeight}p
-                    </span>
+                  <div className="flex flex-col gap-2">
+                    <div className="rounded-lg bg-zinc-950/80 border border-zinc-800/80 px-3 py-2 text-[11px] text-zinc-400 flex items-center justify-between">
+                      <span>План кодирования:</span>
+                      <span className="font-mono text-zinc-200">
+                        ~{estimate.videoKbps} kbps · {estimate.maxHeight}p
+                      </span>
+                    </div>
+                    {estimate.lowQualityWarning && (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/40 px-3 py-2 text-[11px] text-amber-300 flex items-start gap-2">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          Низкий битрейт: картинка может быть мыльной. Попробуйте
+                          обрезать короче или увеличить лимит МБ.
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -484,14 +729,19 @@ export default function App() {
                   </button>
                 ) : (
                   <div className="flex flex-col gap-2">
-                    <div className="flex items-center justify-between text-xs text-zinc-300">
-                      <span>
+                    <div className="flex items-center justify-between text-xs text-zinc-300 gap-2">
+                      <span className="truncate">
                         {progress && progress.total_phases === 2
                           ? `Проход ${progress.phase} из 2`
                           : "Сжатие..."}
                         {progress?.speed ? ` (${progress.speed})` : ""}
                       </span>
-                      <span className="font-mono">{Math.round(overallPercent)}%</span>
+                      <span className="font-mono shrink-0">
+                        {Math.round(overallPercent)}%
+                        {progress?.eta_seconds != null
+                          ? ` · ${formatEta(progress.eta_seconds)}`
+                          : ""}
+                      </span>
                     </div>
                     <div className="h-2 rounded-full bg-zinc-800 overflow-hidden">
                       <div

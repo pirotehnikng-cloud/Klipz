@@ -27,7 +27,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ffmpeg::probe_video,
             ffmpeg::compress_video,
-            ffmpeg::cancel_compression
+            ffmpeg::cancel_compression,
+            ffmpeg::resolve_output_next_to_source,
+            ffmpeg::extract_preview_frame
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
