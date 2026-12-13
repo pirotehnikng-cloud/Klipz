@@ -312,6 +312,10 @@ pub async fn start_recording(
     let tx_arc = state.done_tx.clone();
     let app_clone = app.clone();
 
+    if let Some(ref reg) = options.region {
+        open_region_border_window(&app, reg);
+    }
+
     tauri::async_runtime::spawn(async move {
         let mut stderr_tail = String::new();
         let mut exit_code: Option<i32> = None;
@@ -355,6 +359,7 @@ pub async fn start_recording(
         }
 
         if let Err(err_msg) = result {
+            close_region_border_window(&app_clone);
             let _ = app_clone.emit("recording-error", err_msg);
         }
     });
@@ -362,8 +367,55 @@ pub async fn start_recording(
     Ok(out_str)
 }
 
+fn open_region_border_window(app: &AppHandle, reg: &CaptureRegion) {
+    if let Some(existing) = app.get_webview_window("region-border") {
+        let _ = existing.close();
+    }
+
+    let scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+
+    let pad = 3.0;
+    let x = (reg.x as f64 / scale) - pad;
+    let y = (reg.y as f64 / scale) - pad;
+    let w = (reg.width as f64 / scale) + pad * 2.0;
+    let h = (reg.height as f64 / scale) + pad * 2.0;
+
+    if let Ok(win) = WebviewWindowBuilder::new(
+        app,
+        "region-border",
+        WebviewUrl::App("index.html?overlay=border".into()),
+    )
+    .title("Klipz Region Border")
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(false)
+    .position(x.max(0.0), y.max(0.0))
+    .inner_size(w.max(20.0), h.max(20.0))
+    .build()
+    {
+        let _ = win.set_ignore_cursor_events(true);
+    }
+}
+
+fn close_region_border_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("region-border") {
+        let _ = win.close();
+    }
+}
+
 #[tauri::command]
-pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, String> {
+pub async fn stop_recording(
+    app: AppHandle,
+    state: State<'_, RecorderState>,
+) -> Result<String, String> {
     let maybe_child = {
         let mut guard = state.child.lock().map_err(|e| e.to_string())?;
         guard.take()
@@ -393,6 +445,8 @@ pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, S
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
+
+    close_region_border_window(&app);
 
     if !output_path.exists() {
         return Err("Recording file was not created".to_string());
