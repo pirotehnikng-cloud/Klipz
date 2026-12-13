@@ -181,13 +181,15 @@ jobs:
           echo "name=Klipz v$VER" >> $GITHUB_OUTPUT
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: ${{ steps.version.outputs.name }}
-          body: "Automated release build of Klipz (Windows, macOS Apple Silicon & Intel, Linux)."
-          draft: false
-          prerelease: false
-          files: artifacts/*
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          NAME="${{ steps.version.outputs.name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists, uploading assets..."
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            echo "Creating release $TAG..."
+            gh release create "$TAG" artifacts/* --title "$NAME" --notes "Automated release build of Klipz (Windows, macOS Apple Silicon & Intel, Linux)."
+          fi
