@@ -10,14 +10,20 @@ import {
   CheckCircle2,
   Circle,
   Cpu,
+  Crop,
   Film,
   FolderOpen,
   Image as ImageIcon,
   Languages,
+  Mic,
+  Monitor,
+  RefreshCw,
   Scissors,
   Sparkles,
+  Square,
   Target,
   Upload,
+  Video,
   Volume2,
   VolumeX,
   X,
@@ -55,6 +61,18 @@ interface CompressResult {
 
 interface HwEncoderInfo {
   encoder: string;
+  label: string;
+}
+
+interface CaptureRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface AudioDevice {
+  id: string;
   label: string;
 }
 
@@ -103,6 +121,16 @@ const I18N = {
     doneSize: "Готово! Итоговый размер:",
     openFolder: "Открыть в папке",
     dialogVideo: "Видео",
+    recBtn: "Запись экрана",
+    recFullScreen: "Весь экран",
+    recRegion: "Область",
+    recNoAudio: "Без звука",
+    recStart: "Начать запись",
+    recStop: "Остановить",
+    recActive: "Идёт запись",
+    recOpening: "Открываю запись...",
+    recClearRegion: "Сбросить область",
+    recRefreshMic: "Обновить список микрофонов",
   },
   en: {
     subtitle: "Trim & compress to exact file size",
@@ -148,6 +176,16 @@ const I18N = {
     doneSize: "Done! Final size:",
     openFolder: "Show in folder",
     dialogVideo: "Video",
+    recBtn: "Record Screen",
+    recFullScreen: "Full Screen",
+    recRegion: "Region",
+    recNoAudio: "No audio",
+    recStart: "Start Recording",
+    recStop: "Stop",
+    recActive: "Recording",
+    recOpening: "Opening recording...",
+    recClearRegion: "Clear region",
+    recRefreshMic: "Refresh microphones",
   },
 } as const;
 
@@ -223,6 +261,17 @@ export default function App() {
   const [previewFramePath, setPreviewFramePath] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
 
+  // Screen recording state
+  const [showRecorder, setShowRecorder] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [stoppingRec, setStoppingRec] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [recFps, setRecFps] = useState<number>(30);
+  const [recRegion, setRecRegion] = useState<CaptureRegion | null>(null);
+  const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
+  const [selectedAudioDevice, setSelectedAudioDevice] = useState<string>("");
+  const [loadingDevices, setLoadingDevices] = useState(false);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const toggleLang = () => {
@@ -281,15 +330,54 @@ export default function App() {
     }
   };
 
+  const refreshAudioDevices = async () => {
+    setLoadingDevices(true);
+    try {
+      const list = await invoke<AudioDevice[]>("list_audio_devices");
+      setAudioDevices(list);
+    } catch {
+      setAudioDevices([]);
+    } finally {
+      setLoadingDevices(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!recording) return;
+    const timer = window.setInterval(() => {
+      setRecSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recording]);
+
   useEffect(() => {
     let unlistenDrop: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+    let unlistenRegion: (() => void) | undefined;
+    let unlistenRecErr: (() => void) | undefined;
 
     invoke<HwEncoderInfo | null>("detect_hw_encoder")
       .then((info) => {
         if (info) setHwInfo(info);
       })
       .catch(() => {});
+
+    void refreshAudioDevices();
+
+    listen<CaptureRegion>("region-selected", (event) => {
+      setRecRegion(event.payload);
+      setShowRecorder(true);
+    }).then((fn) => {
+      unlistenRegion = fn;
+    });
+
+    listen<string>("recording-error", (event) => {
+      setRecording(false);
+      setStoppingRec(false);
+      setError(event.payload);
+    }).then((fn) => {
+      unlistenRecErr = fn;
+    });
 
     getCurrentWebview()
       .onDragDropEvent((event) => {
@@ -318,8 +406,52 @@ export default function App() {
     return () => {
       unlistenDrop?.();
       unlistenProgress?.();
+      unlistenRegion?.();
+      unlistenRecErr?.();
     };
   }, []);
+
+  const handleOpenRegionSelector = async () => {
+    setError(null);
+    try {
+      await invoke("open_region_selector");
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleStartRecording = async () => {
+    setError(null);
+    setRecSeconds(0);
+    try {
+      await invoke<string>("start_recording", {
+        options: {
+          fps: recFps,
+          region: recRegion,
+          audio_device: selectedAudioDevice || null,
+        },
+      });
+      setRecording(true);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleStopRecording = async () => {
+    setStoppingRec(true);
+    setError(null);
+    try {
+      const recordedPath = await invoke<string>("stop_recording");
+      setRecording(false);
+      setShowRecorder(false);
+      await loadVideoFile(recordedPath);
+    } catch (err) {
+      setRecording(false);
+      setError(String(err));
+    } finally {
+      setStoppingRec(false);
+    }
+  };
 
   const handleSelectFile = async () => {
     const selected = await open({
@@ -474,6 +606,23 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <button
+            onClick={() => setShowRecorder((v) => !v)}
+            disabled={compressing}
+            className={`text-xs px-2.5 py-1.5 rounded-lg border transition cursor-pointer flex items-center gap-1.5 disabled:opacity-40 ${
+              recording
+                ? "bg-red-500/20 border-red-500/60 text-red-300"
+                : showRecorder
+                  ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
+                  : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300"
+            }`}
+          >
+            <Video className="w-3.5 h-3.5" />
+            {recording
+              ? `${t.recActive} · ${formatTime(recSeconds).slice(0, -2)}`
+              : t.recBtn}
+          </button>
+
+          <button
             onClick={toggleLang}
             className="text-xs px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 transition cursor-pointer flex items-center gap-1.5"
             title="Switch language"
@@ -496,6 +645,126 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 p-6 flex flex-col gap-5 max-w-5xl w-full mx-auto">
+        {showRecorder && (
+          <div className="rounded-xl bg-zinc-900/90 border border-zinc-800 p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={recording}
+                onClick={() => setRecRegion(null)}
+                className={`text-xs px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer disabled:opacity-40 ${
+                  !recRegion
+                    ? "bg-emerald-500/20 border-emerald-500/60 text-emerald-300"
+                    : "bg-zinc-950 border-zinc-800 text-zinc-400"
+                }`}
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                {t.recFullScreen}
+              </button>
+
+              <button
+                type="button"
+                disabled={recording}
+                onClick={() => void handleOpenRegionSelector()}
+                className={`text-xs px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer disabled:opacity-40 ${
+                  recRegion
+                    ? "bg-emerald-500/20 border-emerald-500/60 text-emerald-300"
+                    : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                }`}
+              >
+                <Crop className="w-3.5 h-3.5" />
+                {recRegion
+                  ? `${recRegion.width}×${recRegion.height}`
+                  : t.recRegion}
+              </button>
+
+              {recRegion && !recording && (
+                <button
+                  type="button"
+                  onClick={() => setRecRegion(null)}
+                  title={t.recClearRegion}
+                  className="text-zinc-500 hover:text-zinc-300 p-1 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <div className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded-lg p-0.5 text-[11px]">
+                {[30, 60].map((fps) => (
+                  <button
+                    key={fps}
+                    type="button"
+                    disabled={recording}
+                    onClick={() => setRecFps(fps)}
+                    className={`px-2 py-1 rounded cursor-pointer disabled:opacity-40 ${
+                      recFps === fps
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "text-zinc-500 hover:text-zinc-300"
+                    }`}
+                  >
+                    {fps} fps
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1 text-xs">
+                <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <select
+                  disabled={recording}
+                  value={selectedAudioDevice}
+                  onChange={(e) => setSelectedAudioDevice(e.target.value)}
+                  className="bg-transparent text-zinc-200 focus:outline-none max-w-[180px] text-xs cursor-pointer"
+                >
+                  <option value="" className="bg-zinc-950">
+                    {t.recNoAudio}
+                  </option>
+                  {audioDevices.map((d) => (
+                    <option key={d.id} value={d.id} className="bg-zinc-950">
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={recording || loadingDevices}
+                  onClick={() => void refreshAudioDevices()}
+                  title={t.recRefreshMic}
+                  className="text-zinc-500 hover:text-zinc-200 cursor-pointer disabled:opacity-40"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${loadingDevices ? "animate-spin" : ""}`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {!recording ? (
+                <button
+                  type="button"
+                  onClick={() => void handleStartRecording()}
+                  className="px-3.5 py-1.5 rounded-lg bg-red-500 hover:bg-red-400 text-white font-medium text-xs flex items-center gap-1.5 cursor-pointer shadow shadow-red-500/20"
+                >
+                  <span className="w-2 h-2 rounded-full bg-white" />
+                  {t.recStart}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={stoppingRec}
+                  onClick={() => void handleStopRecording()}
+                  className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <Square className="w-3 h-3 fill-white" />
+                  {stoppingRec
+                    ? t.recOpening
+                    : `${t.recStop} (${formatTime(recSeconds).slice(0, -2)})`}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {!video ? (
           <div
             onClick={handleSelectFile}

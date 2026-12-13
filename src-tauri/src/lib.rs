@@ -1,5 +1,7 @@
 mod ffmpeg;
+mod recorder;
 
+use recorder::RecorderState;
 use std::sync::{Arc, Mutex};
 use tauri_plugin_shell::process::CommandChild;
 
@@ -21,6 +23,7 @@ impl Default for AppState {
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .manage(RecorderState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
@@ -30,7 +33,11 @@ pub fn run() {
             ffmpeg::cancel_compression,
             ffmpeg::detect_hw_encoder,
             ffmpeg::resolve_output_next_to_source,
-            ffmpeg::extract_preview_frame
+            ffmpeg::extract_preview_frame,
+            recorder::list_audio_devices,
+            recorder::start_recording,
+            recorder::stop_recording,
+            recorder::open_region_selector
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

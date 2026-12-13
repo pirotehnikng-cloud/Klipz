@@ -2,9 +2,10 @@
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "default",
   "description": "Default capabilities for Klipz",
-  "windows": ["main"],
+  "windows": ["main", "region-selector"],
   "permissions": [
     "core:default",
+    "core:window:allow-close",
     "dialog:default",
     "opener:default",
     {
