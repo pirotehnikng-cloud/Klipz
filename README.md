@@ -9,6 +9,9 @@
     <a href="https://github.com/pirotehnikng-cloud/Klipz/releases">
       <img src="https://img.shields.io/github/downloads/pirotehnikng-cloud/Klipz/total?style=flat-square&color=10b981&label=downloads" alt="Total downloads" />
     </a>
+    <a href="./LICENSE">
+      <img src="https://img.shields.io/github/license/pirotehnikng-cloud/Klipz?style=flat-square&color=34d399" alt="License" />
+    </a>
   </p>
   <p>
     <a href="https://github.com/pirotehnikng-cloud/Klipz/releases"><strong>Download / Скачать</strong></a>
@@ -69,3 +72,7 @@ npm run tauri build  # Релизная сборка
 ```
 
 Автоматическая сборка под Windows, macOS (arm64 / x86_64) и Linux настроена в [`.github/workflows/build.yml`](./.github/workflows/build.yml).
+
+## Лицензия
+
+Проект распространяется под лицензией [GPL-3.0](./LICENSE).

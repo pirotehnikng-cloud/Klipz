@@ -3,6 +3,7 @@ name = "klipz"
 version = "0.6.1"
 description = "Compact video trimmer & compressor to exact file size"
 authors = ["Klipz Contributors"]
+license = "GPL-3.0"
 edition = "2021"
 
 [lib]
