@@ -1,0 +1,27 @@
+name: Cleanup Old Releases
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Delete all releases except current version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CURRENT="v$(node -p "require('./package.json').version")"
+          echo "Keeping release: $CURRENT"
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | while read -r tag; do
+            if [ -n "$tag" ] && [ "$tag" != "$CURRENT" ]; then
+              echo "Deleting release $tag..."
+              gh release delete "$tag" --cleanup-tag --yes || true
+            fi
+          done
