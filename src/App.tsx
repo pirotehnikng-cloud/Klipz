@@ -80,6 +80,7 @@ const I18N = {
   ru: {
     subtitle: "Обрезка и сжатие точно под размер",
     chooseAnother: "Выбрать другое видео",
+    clearVideo: "Убрать видео",
     analyzing: "Анализирую видео...",
     dropHint: "Перетащите видео сюда или нажмите для выбора",
     dropSub: "MP4, MOV, MKV, AVI, WebM — локально, без облака",
@@ -135,6 +136,7 @@ const I18N = {
   en: {
     subtitle: "Trim & compress to exact file size",
     chooseAnother: "Choose another video",
+    clearVideo: "Close video",
     analyzing: "Analyzing video...",
     dropHint: "Drop a video here or click to browse",
     dropSub: "MP4, MOV, MKV, AVI, WebM — 100% local, no cloud",
@@ -273,6 +275,8 @@ export default function App() {
   const [loadingDevices, setLoadingDevices] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const recRegionRef = useRef<CaptureRegion | null>(null);
+  recRegionRef.current = recRegion;
 
   const toggleLang = () => {
     const next: Lang = lang === "ru" ? "en" : "ru";
@@ -350,10 +354,28 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [recording]);
 
+  const handleClearVideo = () => {
+    setVideo(null);
+    setResult(null);
+    setError(null);
+    setPlayerError(false);
+    setPreviewFramePath(null);
+    setProgress(null);
+  };
+
+  useEffect(() => {
+    if (showRecorder && recRegion) {
+      void invoke("preview_region_border", { region: recRegion }).catch(() => {});
+    } else if (!recording) {
+      void invoke("clear_region_border").catch(() => {});
+    }
+  }, [showRecorder, recRegion, recording]);
+
   useEffect(() => {
     let unlistenDrop: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
     let unlistenRegion: (() => void) | undefined;
+    let unlistenRegionCancel: (() => void) | undefined;
     let unlistenRecErr: (() => void) | undefined;
 
     invoke<HwEncoderInfo | null>("detect_hw_encoder")
@@ -367,8 +389,17 @@ export default function App() {
     listen<CaptureRegion>("region-selected", (event) => {
       setRecRegion(event.payload);
       setShowRecorder(true);
+      void invoke("preview_region_border", { region: event.payload }).catch(() => {});
     }).then((fn) => {
       unlistenRegion = fn;
+    });
+
+    listen("region-cancelled", () => {
+      if (recRegionRef.current) {
+        void invoke("preview_region_border", { region: recRegionRef.current }).catch(() => {});
+      }
+    }).then((fn) => {
+      unlistenRegionCancel = fn;
     });
 
     listen<string>("recording-error", (event) => {
@@ -407,6 +438,7 @@ export default function App() {
       unlistenDrop?.();
       unlistenProgress?.();
       unlistenRegion?.();
+      unlistenRegionCancel?.();
       unlistenRecErr?.();
     };
   }, []);
@@ -414,7 +446,7 @@ export default function App() {
   const handleOpenRegionSelector = async () => {
     setError(null);
     try {
-      await invoke("open_region_selector");
+      await invoke("open_region_selector", { currentRegion: recRegion });
     } catch (err) {
       setError(String(err));
     }
@@ -632,13 +664,23 @@ export default function App() {
           </button>
 
           {video && (
-            <button
-              onClick={handleSelectFile}
-              disabled={compressing}
-              className="text-xs px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 transition cursor-pointer disabled:opacity-40"
-            >
-              {t.chooseAnother}
-            </button>
+            <>
+              <button
+                onClick={handleSelectFile}
+                disabled={compressing}
+                className="text-xs px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 transition cursor-pointer disabled:opacity-40"
+              >
+                {t.chooseAnother}
+              </button>
+              <button
+                onClick={handleClearVideo}
+                disabled={compressing}
+                title={t.clearVideo}
+                className="text-xs p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-zinc-200 transition cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </>
           )}
         </div>
       </header>

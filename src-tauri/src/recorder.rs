@@ -26,12 +26,20 @@ pub struct AudioDevice {
     pub label: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SelectorInitData {
+    pub bg_path: Option<String>,
+    pub region: Option<CaptureRegion>,
+}
+
 pub struct RecorderState {
     pub child: Arc<Mutex<Option<CommandChild>>>,
     pub output_path: Arc<Mutex<Option<PathBuf>>>,
     pub done_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>,
     pub done_rx: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>>,
     pub border_thread_id: Arc<Mutex<Option<u32>>>,
+    pub selector_bg: Arc<Mutex<Option<String>>>,
+    pub pending_region: Arc<Mutex<Option<CaptureRegion>>>,
 }
 
 impl Default for RecorderState {
@@ -42,6 +50,8 @@ impl Default for RecorderState {
             done_tx: Arc::new(Mutex::new(None)),
             done_rx: Arc::new(Mutex::new(None)),
             border_thread_id: Arc::new(Mutex::new(None)),
+            selector_bg: Arc::new(Mutex::new(None)),
+            pending_region: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -426,10 +436,101 @@ pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, S
 }
 
 #[tauri::command]
-pub async fn open_region_selector(app: AppHandle) -> Result<(), String> {
+pub fn preview_region_border(
+    state: State<'_, RecorderState>,
+    region: CaptureRegion,
+) -> Result<(), String> {
+    show_region_border(state.border_thread_id.clone(), region);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_region_border(state: State<'_, RecorderState>) -> Result<(), String> {
+    hide_region_border(&state.border_thread_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_selector_init(state: State<'_, RecorderState>) -> Result<SelectorInitData, String> {
+    let bg_path = state.selector_bg.lock().map_err(|e| e.to_string())?.clone();
+    let region = state
+        .pending_region
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    Ok(SelectorInitData { bg_path, region })
+}
+
+async fn capture_screen_snapshot(app: &AppHandle) -> Option<String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!("klipz_sel_bg_{stamp}.jpg"));
+    let out_str = out_path.to_string_lossy().to_string();
+
+    let mut args: Vec<String> = vec!["-nostdin".into(), "-y".into()];
+
+    #[cfg(target_os = "windows")]
+    {
+        args.extend(["-f".into(), "gdigrab".into(), "-i".into(), "desktop".into()]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        args.extend(["-f".into(), "avfoundation".into(), "-i".into(), "1:none".into()]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+        args.extend(["-f".into(), "x11grab".into(), "-i".into(), display]);
+    }
+
+    args.extend([
+        "-frames:v".into(),
+        "1".into(),
+        "-q:v".into(),
+        "3".into(),
+        out_str.clone(),
+    ]);
+
+    let ok = app
+        .shell()
+        .sidecar("ffmpeg")
+        .ok()?
+        .args(args)
+        .output()
+        .await
+        .ok()?
+        .status
+        .success();
+
+    if ok && out_path.exists() {
+        Some(out_str)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+pub async fn open_region_selector(
+    app: AppHandle,
+    state: State<'_, RecorderState>,
+    current_region: Option<CaptureRegion>,
+) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("region-selector") {
         let _ = existing.set_focus();
         return Ok(());
+    }
+
+    // Hide preview border temporarily while selecting
+    hide_region_border(&state.border_thread_id);
+
+    let bg = capture_screen_snapshot(&app).await;
+    if let Ok(mut g) = state.selector_bg.lock() {
+        *g = bg;
+    }
+    if let Ok(mut g) = state.pending_region.lock() {
+        *g = current_region;
     }
 
     let monitor = app
@@ -457,7 +558,6 @@ pub async fn open_region_selector(app: AppHandle) -> Result<(), String> {
     )
     .title("Klipz Region Selector")
     .decorations(false)
-    .transparent(true)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)

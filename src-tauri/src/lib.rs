@@ -39,7 +39,10 @@ pub fn run() {
             recorder::list_audio_devices,
             recorder::start_recording,
             recorder::stop_recording,
-            recorder::open_region_selector
+            recorder::open_region_selector,
+            recorder::preview_region_border,
+            recorder::clear_region_border,
+            recorder::get_selector_init
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
