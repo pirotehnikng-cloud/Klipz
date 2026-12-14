@@ -109,8 +109,8 @@ pub fn show_border(thread_id_slot: Arc<Mutex<Option<u32>>>, reg: CaptureRegion) 
         RegisterClassW(&wc);
 
         let t: i32 = 3;
-        let x = reg.x.max(0);
-        let y = reg.y.max(0);
+        let x = reg.x;
+        let y = reg.y;
         let w = reg.width as i32;
         let h = reg.height as i32;
 

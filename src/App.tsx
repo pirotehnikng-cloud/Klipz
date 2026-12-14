@@ -76,6 +76,17 @@ interface AudioDevice {
   label: string;
 }
 
+interface MonitorInfo {
+  index: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale_factor: number;
+  is_primary: boolean;
+}
+
 const I18N = {
   ru: {
     subtitle: "Обрезка и сжатие точно под размер",
@@ -132,6 +143,7 @@ const I18N = {
     recOpening: "Открываю запись...",
     recClearRegion: "Сбросить область",
     recRefreshMic: "Обновить список микрофонов",
+    recMonitor: "Монитор",
   },
   en: {
     subtitle: "Trim & compress to exact file size",
@@ -188,6 +200,7 @@ const I18N = {
     recOpening: "Opening recording...",
     recClearRegion: "Clear region",
     recRefreshMic: "Refresh microphones",
+    recMonitor: "Display",
   },
 } as const;
 
@@ -273,6 +286,8 @@ export default function App() {
   const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
   const [selectedAudioDevice, setSelectedAudioDevice] = useState<string>("");
   const [loadingDevices, setLoadingDevices] = useState(false);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [selectedMonitorIdx, setSelectedMonitorIdx] = useState<number>(0);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const recRegionRef = useRef<CaptureRegion | null>(null);
@@ -386,6 +401,14 @@ export default function App() {
 
     void refreshAudioDevices();
 
+    invoke<MonitorInfo[]>("list_monitors")
+      .then((list) => {
+        setMonitors(list);
+        const primary = list.find((m) => m.is_primary) ?? list[0];
+        if (primary) setSelectedMonitorIdx(primary.index);
+      })
+      .catch(() => {});
+
     listen<CaptureRegion>("region-selected", (event) => {
       setRecRegion(event.payload);
       setShowRecorder(true);
@@ -446,7 +469,10 @@ export default function App() {
   const handleOpenRegionSelector = async () => {
     setError(null);
     try {
-      await invoke("open_region_selector", { currentRegion: recRegion });
+      await invoke("open_region_selector", {
+        monitorIndex: selectedMonitorIdx,
+        currentRegion: recRegion,
+      });
     } catch (err) {
       setError(String(err));
     }
@@ -455,11 +481,14 @@ export default function App() {
   const handleStartRecording = async () => {
     setError(null);
     setRecSeconds(0);
+    const activeMonitor =
+      monitors.find((m) => m.index === selectedMonitorIdx) ?? null;
     try {
       await invoke<string>("start_recording", {
         options: {
           fps: recFps,
           region: recRegion,
+          monitor: activeMonitor,
           audio_device: selectedAudioDevice || null,
         },
       });
@@ -690,6 +719,31 @@ export default function App() {
         {showRecorder && (
           <div className="rounded-xl bg-zinc-900/90 border border-zinc-800 p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
             <div className="flex flex-wrap items-center gap-2">
+              {monitors.length > 1 && (
+                <div className="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1 text-xs">
+                  <Monitor className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <select
+                    disabled={recording}
+                    value={selectedMonitorIdx}
+                    onChange={(e) => {
+                      setSelectedMonitorIdx(Number(e.target.value));
+                      setRecRegion(null);
+                    }}
+                    className="bg-transparent text-zinc-200 focus:outline-none text-xs cursor-pointer"
+                  >
+                    {monitors.map((m) => (
+                      <option
+                        key={m.index}
+                        value={m.index}
+                        className="bg-zinc-950"
+                      >
+                        {t.recMonitor} {m.index + 1} ({m.width}×{m.height})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <button
                 type="button"
                 disabled={recording}

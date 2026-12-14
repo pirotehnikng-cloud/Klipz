@@ -14,9 +14,22 @@ pub struct CaptureRegion {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingOptions {
     pub fps: u32,
     pub region: Option<CaptureRegion>,
+    pub monitor: Option<MonitorInfo>,
     pub audio_device: Option<String>,
 }
 
@@ -30,6 +43,10 @@ pub struct AudioDevice {
 pub struct SelectorInitData {
     pub bg_path: Option<String>,
     pub region: Option<CaptureRegion>,
+    pub monitor_x: i32,
+    pub monitor_y: i32,
+    pub monitor_w: u32,
+    pub monitor_h: u32,
 }
 
 pub struct RecorderState {
@@ -40,6 +57,7 @@ pub struct RecorderState {
     pub border_thread_id: Arc<Mutex<Option<u32>>>,
     pub selector_bg: Arc<Mutex<Option<String>>>,
     pub pending_region: Arc<Mutex<Option<CaptureRegion>>>,
+    pub selector_monitor: Arc<Mutex<Option<MonitorInfo>>>,
 }
 
 impl Default for RecorderState {
@@ -52,6 +70,7 @@ impl Default for RecorderState {
             border_thread_id: Arc::new(Mutex::new(None)),
             selector_bg: Arc::new(Mutex::new(None)),
             pending_region: Arc::new(Mutex::new(None)),
+            selector_monitor: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -214,9 +233,20 @@ pub async fn start_recording(
             let h = ensure_even(reg.height);
             args.extend([
                 "-offset_x".into(),
-                reg.x.max(0).to_string(),
+                reg.x.to_string(),
                 "-offset_y".into(),
-                reg.y.max(0).to_string(),
+                reg.y.to_string(),
+                "-video_size".into(),
+                format!("{w}x{h}"),
+            ]);
+        } else if let Some(ref mon) = options.monitor {
+            let w = ensure_even(mon.width);
+            let h = ensure_even(mon.height);
+            args.extend([
+                "-offset_x".into(),
+                mon.x.to_string(),
+                "-offset_y".into(),
+                mon.y.to_string(),
                 "-video_size".into(),
                 format!("{w}x{h}"),
             ]);
@@ -451,6 +481,39 @@ pub fn clear_region_border(state: State<'_, RecorderState>) -> Result<(), String
 }
 
 #[tauri::command]
+pub fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
+    let primary = app.primary_monitor().ok().flatten();
+    let monitors = app
+        .available_monitors()
+        .map_err(|e| format!("Failed to list monitors: {e}"))?;
+
+    let mut out = Vec::with_capacity(monitors.len());
+    for (idx, m) in monitors.into_iter().enumerate() {
+        let pos = m.position();
+        let size = m.size();
+        let is_primary = primary
+            .as_ref()
+            .map(|p| p.position() == pos && p.size() == size)
+            .unwrap_or(idx == 0);
+        let raw_name = m
+            .name()
+            .cloned()
+            .unwrap_or_else(|| format!("Display {}", idx + 1));
+        out.push(MonitorInfo {
+            index: idx,
+            name: raw_name,
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            scale_factor: m.scale_factor(),
+            is_primary,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
 pub fn get_selector_init(state: State<'_, RecorderState>) -> Result<SelectorInitData, String> {
     let bg_path = state.selector_bg.lock().map_err(|e| e.to_string())?.clone();
     let region = state
@@ -458,10 +521,25 @@ pub fn get_selector_init(state: State<'_, RecorderState>) -> Result<SelectorInit
         .lock()
         .map_err(|e| e.to_string())?
         .clone();
-    Ok(SelectorInitData { bg_path, region })
+    let mon = state
+        .selector_monitor
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    let (monitor_x, monitor_y, monitor_w, monitor_h) = mon
+        .map(|m| (m.x, m.y, m.width, m.height))
+        .unwrap_or((0, 0, 1920, 1080));
+    Ok(SelectorInitData {
+        bg_path,
+        region,
+        monitor_x,
+        monitor_y,
+        monitor_w,
+        monitor_h,
+    })
 }
 
-async fn capture_screen_snapshot(app: &AppHandle) -> Option<String> {
+async fn capture_screen_snapshot(app: &AppHandle, mon: &MonitorInfo) -> Option<String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -473,16 +551,35 @@ async fn capture_screen_snapshot(app: &AppHandle) -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        args.extend(["-f".into(), "gdigrab".into(), "-i".into(), "desktop".into()]);
+        args.extend([
+            "-f".into(),
+            "gdigrab".into(),
+            "-offset_x".into(),
+            mon.x.to_string(),
+            "-offset_y".into(),
+            mon.y.to_string(),
+            "-video_size".into(),
+            format!("{}x{}", mon.width, mon.height),
+            "-i".into(),
+            "desktop".into(),
+        ]);
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = mon;
         args.extend(["-f".into(), "avfoundation".into(), "-i".into(), "1:none".into()]);
     }
     #[cfg(target_os = "linux")]
     {
         let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
-        args.extend(["-f".into(), "x11grab".into(), "-i".into(), display]);
+        args.extend([
+            "-f".into(),
+            "x11grab".into(),
+            "-video_size".into(),
+            format!("{}x{}", mon.width, mon.height),
+            "-i".into(),
+            format!("{display}+{},{}", mon.x.max(0), mon.y.max(0)),
+        ]);
     }
 
     args.extend([
@@ -515,6 +612,7 @@ async fn capture_screen_snapshot(app: &AppHandle) -> Option<String> {
 pub async fn open_region_selector(
     app: AppHandle,
     state: State<'_, RecorderState>,
+    monitor_index: Option<usize>,
     current_region: Option<CaptureRegion>,
 ) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("region-selector") {
@@ -522,34 +620,31 @@ pub async fn open_region_selector(
         return Ok(());
     }
 
-    // Hide preview border temporarily while selecting
     hide_region_border(&state.border_thread_id);
 
-    let bg = capture_screen_snapshot(&app).await;
+    let monitors = list_monitors(app.clone())?;
+    let target_mon = monitor_index
+        .and_then(|idx| monitors.iter().find(|m| m.index == idx).cloned())
+        .or_else(|| monitors.iter().find(|m| m.is_primary).cloned())
+        .or_else(|| monitors.into_iter().next())
+        .ok_or_else(|| "No monitors detected".to_string())?;
+
+    let bg = capture_screen_snapshot(&app, &target_mon).await;
     if let Ok(mut g) = state.selector_bg.lock() {
         *g = bg;
     }
     if let Ok(mut g) = state.pending_region.lock() {
         *g = current_region;
     }
+    if let Ok(mut g) = state.selector_monitor.lock() {
+        *g = Some(target_mon.clone());
+    }
 
-    let monitor = app
-        .primary_monitor()
-        .map_err(|e| format!("Failed to get primary monitor: {e}"))?;
-
-    let (width, height, x, y) = if let Some(m) = monitor {
-        let scale = m.scale_factor();
-        let size = m.size();
-        let pos = m.position();
-        (
-            size.width as f64 / scale,
-            size.height as f64 / scale,
-            pos.x as f64 / scale,
-            pos.y as f64 / scale,
-        )
-    } else {
-        (1920.0, 1080.0, 0.0, 0.0)
-    };
+    let scale = target_mon.scale_factor.max(1.0);
+    let x = target_mon.x as f64 / scale;
+    let y = target_mon.y as f64 / scale;
+    let width = target_mon.width as f64 / scale;
+    let height = target_mon.height as f64 / scale;
 
     WebviewWindowBuilder::new(
         &app,

@@ -21,6 +21,10 @@ interface CaptureRegion {
 interface SelectorInitData {
   bg_path: string | null;
   region: CaptureRegion | null;
+  monitor_x: number;
+  monitor_y: number;
+  monitor_w: number;
+  monitor_h: number;
 }
 
 type DragMode =
@@ -45,6 +49,10 @@ const HANDLES: { id: Handle; cursor: string; posClass: string }[] = [
 export default function RegionSelector() {
   const [bgSrc, setBgSrc] = useState<string | null>(null);
   const [rect, setRect] = useState<Rect | null>(null);
+  const [monitorOrigin, setMonitorOrigin] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
   const dragRef = useRef<DragMode>(null);
 
   const cancelAndClose = async () => {
@@ -58,8 +66,8 @@ export default function RegionSelector() {
     }
     const dpr = window.devicePixelRatio || 1;
     await emit("region-selected", {
-      x: Math.round(targetRect.x * dpr),
-      y: Math.round(targetRect.y * dpr),
+      x: monitorOrigin.x + Math.round(targetRect.x * dpr),
+      y: monitorOrigin.y + Math.round(targetRect.y * dpr),
       width: Math.round(targetRect.width * dpr),
       height: Math.round(targetRect.height * dpr),
     });
@@ -72,14 +80,24 @@ export default function RegionSelector() {
         if (data.bg_path) {
           setBgSrc(convertFileSrc(data.bg_path));
         }
+        setMonitorOrigin({ x: data.monitor_x, y: data.monitor_y });
         if (data.region) {
           const dpr = window.devicePixelRatio || 1;
-          setRect({
-            x: data.region.x / dpr,
-            y: data.region.y / dpr,
-            width: data.region.width / dpr,
-            height: data.region.height / dpr,
-          });
+          const localX = (data.region.x - data.monitor_x) / dpr;
+          const localY = (data.region.y - data.monitor_y) / dpr;
+          if (
+            localX >= -20 &&
+            localY >= -20 &&
+            localX < data.monitor_w / dpr &&
+            localY < data.monitor_h / dpr
+          ) {
+            setRect({
+              x: Math.max(0, localX),
+              y: Math.max(0, localY),
+              width: data.region.width / dpr,
+              height: data.region.height / dpr,
+            });
+          }
         }
       })
       .catch(() => {});

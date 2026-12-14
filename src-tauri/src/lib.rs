@@ -37,6 +37,7 @@ pub fn run() {
             ffmpeg::resolve_output_next_to_source,
             ffmpeg::extract_preview_frame,
             recorder::list_audio_devices,
+            recorder::list_monitors,
             recorder::start_recording,
             recorder::stop_recording,
             recorder::open_region_selector,
