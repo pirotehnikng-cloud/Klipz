@@ -367,11 +367,38 @@ pub async fn start_recording(
     Ok(out_str)
 }
 
-fn open_region_border_window(app: &AppHandle, reg: &CaptureRegion) {
-    if let Some(existing) = app.get_webview_window("region-border") {
+const BORDER_LABELS: [&str; 4] = [
+    "region-border-top",
+    "region-border-bottom",
+    "region-border-left",
+    "region-border-right",
+];
+
+fn spawn_border_bar(app: &AppHandle, label: &str, x: f64, y: f64, w: f64, h: f64) {
+    if let Some(existing) = app.get_webview_window(label) {
         let _ = existing.close();
     }
+    if let Ok(win) = WebviewWindowBuilder::new(
+        app,
+        label,
+        WebviewUrl::App("index.html?overlay=border".into()),
+    )
+    .title("Klipz Region Border")
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(false)
+    .background_color(tauri::window::Color(239, 68, 68, 255))
+    .position(x.max(0.0), y.max(0.0))
+    .inner_size(w.max(2.0), h.max(2.0))
+    .build()
+    {
+        let _ = win.set_ignore_cursor_events(true);
+    }
+}
 
+fn open_region_border_window(app: &AppHandle, reg: &CaptureRegion) {
     let scale = app
         .primary_monitor()
         .ok()
@@ -379,35 +406,23 @@ fn open_region_border_window(app: &AppHandle, reg: &CaptureRegion) {
         .map(|m| m.scale_factor())
         .unwrap_or(1.0);
 
-    let pad = 3.0;
-    let x = (reg.x as f64 / scale) - pad;
-    let y = (reg.y as f64 / scale) - pad;
-    let w = (reg.width as f64 / scale) + pad * 2.0;
-    let h = (reg.height as f64 / scale) + pad * 2.0;
+    let t = 4.0;
+    let x = reg.x as f64 / scale;
+    let y = reg.y as f64 / scale;
+    let w = reg.width as f64 / scale;
+    let h = reg.height as f64 / scale;
 
-    if let Ok(win) = WebviewWindowBuilder::new(
-        app,
-        "region-border",
-        WebviewUrl::App("index.html?overlay=border".into()),
-    )
-    .title("Klipz Region Border")
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .focused(false)
-    .position(x.max(0.0), y.max(0.0))
-    .inner_size(w.max(20.0), h.max(20.0))
-    .build()
-    {
-        let _ = win.set_ignore_cursor_events(true);
-    }
+    spawn_border_bar(app, "region-border-top", x - t, y - t, w + t * 2.0, t);
+    spawn_border_bar(app, "region-border-bottom", x - t, y + h, w + t * 2.0, t);
+    spawn_border_bar(app, "region-border-left", x - t, y, t, h);
+    spawn_border_bar(app, "region-border-right", x + w, y, t, h);
 }
 
 fn close_region_border_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("region-border") {
-        let _ = win.close();
+    for label in BORDER_LABELS {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.close();
+        }
     }
 }
 
