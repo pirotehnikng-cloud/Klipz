@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+mod border_win;
 mod ffmpeg;
 mod recorder;
 

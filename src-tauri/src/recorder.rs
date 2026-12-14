@@ -31,6 +31,7 @@ pub struct RecorderState {
     pub output_path: Arc<Mutex<Option<PathBuf>>>,
     pub done_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>,
     pub done_rx: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>>,
+    pub border_thread_id: Arc<Mutex<Option<u32>>>,
 }
 
 impl Default for RecorderState {
@@ -40,8 +41,23 @@ impl Default for RecorderState {
             output_path: Arc::new(Mutex::new(None)),
             done_tx: Arc::new(Mutex::new(None)),
             done_rx: Arc::new(Mutex::new(None)),
+            border_thread_id: Arc::new(Mutex::new(None)),
         }
     }
+}
+
+fn show_region_border(thread_id_slot: Arc<Mutex<Option<u32>>>, reg: CaptureRegion) {
+    #[cfg(target_os = "windows")]
+    crate::border_win::show_border(thread_id_slot, reg);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (thread_id_slot, reg);
+}
+
+fn hide_region_border(thread_id_slot: &Arc<Mutex<Option<u32>>>) {
+    #[cfg(target_os = "windows")]
+    crate::border_win::hide_border(thread_id_slot);
+    #[cfg(not(target_os = "windows"))]
+    let _ = thread_id_slot;
 }
 
 fn ensure_even(n: u32) -> u32 {
@@ -310,7 +326,12 @@ pub async fn start_recording(
 
     let child_arc = state.child.clone();
     let tx_arc = state.done_tx.clone();
+    let border_arc = state.border_thread_id.clone();
     let app_clone = app.clone();
+
+    if let Some(ref reg) = options.region {
+        show_region_border(border_arc.clone(), reg.clone());
+    }
 
     tauri::async_runtime::spawn(async move {
         let mut stderr_tail = String::new();
@@ -355,6 +376,7 @@ pub async fn start_recording(
         }
 
         if let Err(err_msg) = result {
+            hide_region_border(&border_arc);
             let _ = app_clone.emit("recording-error", err_msg);
         }
     });
@@ -393,6 +415,8 @@ pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, S
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
+
+    hide_region_border(&state.border_thread_id);
 
     if !output_path.exists() {
         return Err("Recording file was not created".to_string());
