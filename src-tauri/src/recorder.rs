@@ -312,10 +312,6 @@ pub async fn start_recording(
     let tx_arc = state.done_tx.clone();
     let app_clone = app.clone();
 
-    if let Some(ref reg) = options.region {
-        open_region_border_window(&app, reg);
-    }
-
     tauri::async_runtime::spawn(async move {
         let mut stderr_tail = String::new();
         let mut exit_code: Option<i32> = None;
@@ -359,7 +355,6 @@ pub async fn start_recording(
         }
 
         if let Err(err_msg) = result {
-            close_region_border_window(&app_clone);
             let _ = app_clone.emit("recording-error", err_msg);
         }
     });
@@ -367,70 +362,8 @@ pub async fn start_recording(
     Ok(out_str)
 }
 
-const BORDER_LABELS: [&str; 4] = [
-    "region-border-top",
-    "region-border-bottom",
-    "region-border-left",
-    "region-border-right",
-];
-
-fn spawn_border_bar(app: &AppHandle, label: &str, x: f64, y: f64, w: f64, h: f64) {
-    if let Some(existing) = app.get_webview_window(label) {
-        let _ = existing.close();
-    }
-    if let Ok(win) = WebviewWindowBuilder::new(
-        app,
-        label,
-        WebviewUrl::App("index.html?overlay=border".into()),
-    )
-    .title("Klipz Region Border")
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .focused(false)
-    .background_color(tauri::window::Color(239, 68, 68, 255))
-    .position(x.max(0.0), y.max(0.0))
-    .inner_size(w.max(2.0), h.max(2.0))
-    .build()
-    {
-        let _ = win.set_ignore_cursor_events(true);
-    }
-}
-
-fn open_region_border_window(app: &AppHandle, reg: &CaptureRegion) {
-    let scale = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .map(|m| m.scale_factor())
-        .unwrap_or(1.0);
-
-    let t = 4.0;
-    let x = reg.x as f64 / scale;
-    let y = reg.y as f64 / scale;
-    let w = reg.width as f64 / scale;
-    let h = reg.height as f64 / scale;
-
-    spawn_border_bar(app, "region-border-top", x - t, y - t, w + t * 2.0, t);
-    spawn_border_bar(app, "region-border-bottom", x - t, y + h, w + t * 2.0, t);
-    spawn_border_bar(app, "region-border-left", x - t, y, t, h);
-    spawn_border_bar(app, "region-border-right", x + w, y, t, h);
-}
-
-fn close_region_border_window(app: &AppHandle) {
-    for label in BORDER_LABELS {
-        if let Some(win) = app.get_webview_window(label) {
-            let _ = win.close();
-        }
-    }
-}
-
 #[tauri::command]
-pub async fn stop_recording(
-    app: AppHandle,
-    state: State<'_, RecorderState>,
-) -> Result<String, String> {
+pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, String> {
     let maybe_child = {
         let mut guard = state.child.lock().map_err(|e| e.to_string())?;
         guard.take()
@@ -460,8 +393,6 @@ pub async fn stop_recording(
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
-
-    close_region_border_window(&app);
 
     if !output_path.exists() {
         return Err("Recording file was not created".to_string());
