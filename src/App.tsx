@@ -31,7 +31,7 @@ import {
   Zap,
 } from "lucide-react";
 
-type Mode = "compress" | "copy" | "note" | "gif";
+type Mode = "compress" | "copy" | "note" | "gif" | "clean_meta";
 type Lang = "ru" | "en";
 
 interface VideoMetadata {
@@ -110,9 +110,12 @@ const I18N = {
     modeCopy: "Без перекод.",
     modeNote: "Кружок 1:1",
     modeGif: "GIF",
+    modeCleanMeta: "Метаданные",
     copyHint: "Мгновенная нарезка без потери качества (-c copy).",
     gifHint: "Оптимизированный GIF (12 fps, до 480p, палитра).",
     noteHint: "Квадратный кроп 640×640, 30 fps для Telegram-кружков.",
+    cleanMetaHint:
+      "Мгновенно удаляет все метаданные (GPS, устройство, теги, главы) из всего файла без перекодирования и потери качества.",
     targetSize: "Целевой размер файла",
     mb: "МБ",
     custom: "Свой",
@@ -129,6 +132,7 @@ const I18N = {
     btnCopy: "Обрезать мгновенно",
     btnNote: (mb: number) => `Сделать кружок (${mb} МБ)`,
     btnGif: "Создать GIF",
+    btnCleanMeta: "Удалить метаданные",
     passOf: (p: number) => `Проход ${p} из 2`,
     processing: "Обработка...",
     cancel: "Отменить",
@@ -168,9 +172,12 @@ const I18N = {
     modeCopy: "Fast Trim",
     modeNote: "Circle 1:1",
     modeGif: "GIF",
+    modeCleanMeta: "Metadata",
     copyHint: "Instant lossless trim without re-encoding (-c copy).",
     gifHint: "Optimized GIF (12 fps, up to 480p, palettegen).",
     noteHint: "Square center crop 640×640, 30 fps for Telegram notes.",
+    cleanMetaHint:
+      "Instantly strips all metadata (GPS, device, tags, chapters) from the entire file without re-encoding or quality loss.",
     targetSize: "Target file size",
     mb: "MB",
     custom: "Custom",
@@ -187,6 +194,7 @@ const I18N = {
     btnCopy: "Trim instantly",
     btnNote: (mb: number) => `Create circle (${mb} MB)`,
     btnGif: "Create GIF",
+    btnCleanMeta: "Strip metadata",
     passOf: (p: number) => `Pass ${p} of 2`,
     processing: "Processing...",
     cancel: "Cancel",
@@ -536,7 +544,8 @@ export default function App() {
   const trimDuration = Math.max(0.5, endTime - startTime);
 
   const estimate = useMemo(() => {
-    if (!video || mode === "copy" || mode === "gif") return null;
+    if (!video || mode === "copy" || mode === "gif" || mode === "clean_meta")
+      return null;
     const targetKb = targetSizeMb * 8192;
     const totalKbps = (targetKb * 0.93) / trimDuration;
     const audioKbps = mute || !video.has_audio ? 0 : totalKbps > 1500 ? 128 : 96;
@@ -572,7 +581,10 @@ export default function App() {
       });
     } else {
       const baseName = video.filename.replace(/\.[^.]+$/, "");
-      const ext = mode === "gif" ? "gif" : "mp4";
+      const origExt =
+        video.filename.split(".").pop()?.toLowerCase() || "mp4";
+      const ext =
+        mode === "gif" ? "gif" : mode === "clean_meta" ? origExt : "mp4";
       const suffix =
         mode === "copy"
           ? "trim"
@@ -580,7 +592,9 @@ export default function App() {
             ? "circle"
             : mode === "gif"
               ? "clip"
-              : `${targetSizeMb}MB`;
+              : mode === "clean_meta"
+                ? "clean"
+                : `${targetSizeMb}MB`;
       outputPath = await save({
         defaultPath: `${baseName}_klipz_${suffix}.${ext}`,
         filters: [
@@ -609,8 +623,8 @@ export default function App() {
         options: {
           input_path: video.path,
           output_path: outputPath,
-          start_time: startTime,
-          end_time: endTime,
+          start_time: mode === "clean_meta" ? 0 : startTime,
+          end_time: mode === "clean_meta" ? video.duration : endTime,
           target_size_mb: targetSizeMb,
           mute,
           two_pass: isTwoPass,
@@ -652,7 +666,9 @@ export default function App() {
         ? t.btnNote(targetSizeMb)
         : mode === "gif"
           ? t.btnGif
-          : t.btnCompress(targetSizeMb);
+          : mode === "clean_meta"
+            ? t.btnCleanMeta
+            : t.btnCompress(targetSizeMb);
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
@@ -1090,13 +1106,14 @@ export default function App() {
             <div className="lg:col-span-5 flex flex-col gap-4">
               <div className="rounded-xl bg-zinc-900/70 border border-zinc-800 p-4 flex flex-col gap-4">
                 {/* Mode Tabs */}
-                <div className="grid grid-cols-4 gap-1.5 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
+                <div className="grid grid-cols-5 gap-1 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
                   {(
                     [
                       { id: "compress", label: t.modeCompress, icon: Sparkles },
                       { id: "copy", label: t.modeCopy, icon: Scissors },
                       { id: "note", label: t.modeNote, icon: Circle },
                       { id: "gif", label: t.modeGif, icon: ImageIcon },
+                      { id: "clean_meta", label: t.modeCleanMeta, icon: ShieldCheck },
                     ] as const
                   ).map(({ id, label, icon: Icon }) => (
                     <button
@@ -1130,6 +1147,11 @@ export default function App() {
                 {mode === "note" && (
                   <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2">
                     {t.noteHint}
+                  </p>
+                )}
+                {mode === "clean_meta" && (
+                  <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2">
+                    {t.cleanMetaHint}
                   </p>
                 )}
 
@@ -1198,7 +1220,7 @@ export default function App() {
 
                 {/* Options */}
                 <div className="flex flex-col gap-2.5 pt-2 border-t border-zinc-800/80">
-                  {mode !== "gif" && (
+                  {mode !== "gif" && mode !== "clean_meta" && (
                     <button
                       type="button"
                       disabled={compressing || !video.has_audio}
@@ -1250,7 +1272,7 @@ export default function App() {
                     </span>
                   </button>
 
-                  {mode !== "gif" && (
+                  {mode !== "gif" && mode !== "clean_meta" && (
                     <button
                       type="button"
                       disabled={compressing}

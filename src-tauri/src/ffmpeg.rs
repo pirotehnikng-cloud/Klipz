@@ -381,6 +381,28 @@ pub async fn compress_video(
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
     match options.mode.as_str() {
+        "clean_meta" => {
+            let clean_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-i".into(),
+                options.input_path.clone(),
+                "-map".into(),
+                "0".into(),
+                "-c".into(),
+                "copy".into(),
+                "-map_metadata".into(),
+                "-1".into(),
+                "-map_chapters".into(),
+                "-1".into(),
+                "-fflags".into(),
+                "+bitexact".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                options.output_path.clone(),
+            ];
+            run_ffmpeg_pass(&app, &state, clean_args, trim_duration, 1, 1).await?;
+        }
         "copy" => {
             let mut copy_args = vec![
                 "-nostdin".into(),
@@ -723,7 +745,14 @@ pub fn resolve_output_next_to_source(
         format!("{target_size_mb:.1}")
     };
 
+    let orig_ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("mp4");
+
     let (suffix, ext) = match mode.as_deref() {
+        Some("clean_meta") => ("klipz_clean".to_string(), orig_ext),
         Some("copy") => ("klipz_trim".to_string(), "mp4"),
         Some("note") => ("klipz_circle".to_string(), "mp4"),
         Some("gif") => ("klipz".to_string(), "gif"),

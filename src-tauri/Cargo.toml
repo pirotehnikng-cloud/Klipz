@@ -1,6 +1,6 @@
 [package]
 name = "klipz"
-version = "0.6.2"
+version = "0.6.3"
 description = "Compact video trimmer & compressor to exact file size"
 authors = ["Klipz Contributors"]
 license = "GPL-3.0"
