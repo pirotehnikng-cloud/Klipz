@@ -19,6 +19,7 @@ import {
   Monitor,
   RefreshCw,
   Scissors,
+  ShieldCheck,
   Sparkles,
   Square,
   Target,
@@ -117,6 +118,7 @@ const I18N = {
     custom: "Свой",
     noAudio: "Без звука (больше битрейта картинке)",
     saveNext: "Сохранять рядом с исходником",
+    stripMeta: "Удалять метаданные (GPS, устройство, теги)",
     hwAccel: "Аппаратное ускорение",
     exact2Pass: "Точный (2-pass)",
     fast1Pass: "Быстрый (1-pass)",
@@ -174,6 +176,7 @@ const I18N = {
     custom: "Custom",
     noAudio: "Mute audio (more bitrate for video)",
     saveNext: "Save next to source file",
+    stripMeta: "Strip metadata (GPS, device, tags)",
     hwAccel: "Hardware acceleration",
     exact2Pass: "Exact (2-pass)",
     fast1Pass: "Fast (1-pass)",
@@ -264,6 +267,7 @@ export default function App() {
   const [mute, setMute] = useState(false);
   const [twoPass, setTwoPass] = useState(true);
   const [saveNextToSource, setSaveNextToSource] = useState(true);
+  const [stripMetadata, setStripMetadata] = useState(true);
   const [hwInfo, setHwInfo] = useState<HwEncoderInfo | null>(null);
   const [useHwAccel, setUseHwAccel] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -616,6 +620,7 @@ export default function App() {
           src_fps: video.fps,
           mode,
           hw_encoder: activeHwEncoder,
+          strip_metadata: stripMetadata,
         },
       });
       setResult(res);
@@ -1244,6 +1249,31 @@ export default function App() {
                       />
                     </span>
                   </button>
+
+                  {mode !== "gif" && (
+                    <button
+                      type="button"
+                      disabled={compressing}
+                      onClick={() => setStripMetadata((v) => !v)}
+                      className="flex items-center justify-between px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      <span className="flex items-center gap-2 text-zinc-300">
+                        <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                        {t.stripMeta}
+                      </span>
+                      <span
+                        className={`w-8 h-4 rounded-full transition relative shrink-0 ${
+                          stripMetadata ? "bg-emerald-500" : "bg-zinc-700"
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-all ${
+                            stripMetadata ? "left-4.5" : "left-0.5"
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  )}
 
                   {mode === "compress" && (
                     <div className="grid grid-cols-2 gap-2">

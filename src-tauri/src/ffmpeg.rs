@@ -35,6 +35,8 @@ pub struct CompressOptions {
     pub mode: String,
     #[serde(default)]
     pub hw_encoder: Option<String>,
+    #[serde(default)]
+    pub strip_metadata: bool,
 }
 
 fn default_mode() -> String {
@@ -397,6 +399,16 @@ pub async fn compress_video(
             } else {
                 copy_args.extend(["-c:a".into(), "copy".into()]);
             }
+            if options.strip_metadata {
+                copy_args.extend([
+                    "-map_metadata".into(),
+                    "-1".into(),
+                    "-map_chapters".into(),
+                    "-1".into(),
+                    "-fflags".into(),
+                    "+bitexact".into(),
+                ]);
+            }
             copy_args.extend([
                 "-avoid_negative_ts".into(),
                 "make_zero".into(),
@@ -471,6 +483,16 @@ pub async fn compress_video(
                     "aac".into(),
                     "-b:a".into(),
                     format!("{}k", plan.audio_bitrate_kbps),
+                ]);
+            }
+            if options.strip_metadata {
+                note_args.extend([
+                    "-map_metadata".into(),
+                    "-1".into(),
+                    "-map_chapters".into(),
+                    "-1".into(),
+                    "-fflags".into(),
+                    "+bitexact".into(),
                 ]);
             }
             note_args.extend([
@@ -550,6 +572,16 @@ pub async fn compress_video(
                 ]);
             }
 
+            if options.strip_metadata {
+                pass2_args.extend([
+                    "-map_metadata".into(),
+                    "-1".into(),
+                    "-map_chapters".into(),
+                    "-1".into(),
+                    "-fflags".into(),
+                    "+bitexact".into(),
+                ]);
+            }
             pass2_args.extend([
                 "-movflags".into(),
                 "+faststart".into(),
@@ -606,6 +638,16 @@ pub async fn compress_video(
                 ]);
             }
 
+            if options.strip_metadata {
+                single_args.extend([
+                    "-map_metadata".into(),
+                    "-1".into(),
+                    "-map_chapters".into(),
+                    "-1".into(),
+                    "-fflags".into(),
+                    "+bitexact".into(),
+                ]);
+            }
             single_args.extend([
                 "-movflags".into(),
                 "+faststart".into(),
