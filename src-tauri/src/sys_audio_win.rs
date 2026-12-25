@@ -153,7 +153,7 @@ impl SysAudioCapture {
                         let _ = file.flush();
                     }
                 }
-            }
+            };
         });
 
         match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
