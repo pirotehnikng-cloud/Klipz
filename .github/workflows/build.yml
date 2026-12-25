@@ -2,12 +2,11 @@ name: Build Klipz
 
 on:
   push:
-    branches: [main, master]
     tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -29,6 +28,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
 
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -90,8 +90,8 @@ jobs:
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
           mkdir -p src-tauri/binaries
-          curl -L "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o ffmpeg.zip
-          curl -L "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip" -o ffprobe.zip
+          curl -fsSL --retry 3 --max-time 120 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o ffmpeg.zip
+          curl -fsSL --retry 3 --max-time 120 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip" -o ffprobe.zip
           unzip -o ffmpeg.zip -d src-tauri/binaries
           unzip -o ffprobe.zip -d src-tauri/binaries
           mv src-tauri/binaries/ffmpeg src-tauri/binaries/ffmpeg-aarch64-apple-darwin
@@ -103,8 +103,8 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin'
         run: |
           mkdir -p src-tauri/binaries
-          curl -L "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip" -o ffmpeg.zip
-          curl -L "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip" -o ffprobe.zip
+          curl -fsSL --retry 3 --max-time 120 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip" -o ffmpeg.zip
+          curl -fsSL --retry 3 --max-time 120 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip" -o ffprobe.zip
           unzip -o ffmpeg.zip -d src-tauri/binaries
           unzip -o ffprobe.zip -d src-tauri/binaries
           mv src-tauri/binaries/ffmpeg src-tauri/binaries/ffmpeg-x86_64-apple-darwin
