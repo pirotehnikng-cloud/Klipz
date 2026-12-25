@@ -1,3 +1,4 @@
+use crate::utils::TempTracker;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,10 +38,26 @@ pub struct CompressOptions {
     pub hw_encoder: Option<String>,
     #[serde(default)]
     pub strip_metadata: bool,
+    #[serde(default)]
+    pub rotate: u16,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub target_format: Option<String>,
 }
 
 fn default_mode() -> String {
     "compress".to_string()
+}
+
+fn default_speed() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct CompareFrames {
+    pub before_path: String,
+    pub after_path: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -347,17 +364,54 @@ async fn run_ffmpeg_pass(
     Ok(())
 }
 
+fn build_video_filters(
+    base_filters: Vec<String>,
+    rotate: u16,
+    speed: f64,
+) -> Option<String> {
+    let mut parts = base_filters;
+    match rotate {
+        90 => parts.push("transpose=1".to_string()),
+        180 => parts.push("hflip,vflip".to_string()),
+        270 => parts.push("transpose=2".to_string()),
+        _ => {}
+    }
+    if (speed - 1.0).abs() > 0.01 {
+        parts.push(format!("setpts=PTS/{speed:.3}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+fn build_audio_filter(speed: f64) -> Option<String> {
+    if (speed - 1.0).abs() <= 0.01 {
+        return None;
+    }
+    let clamped = speed.clamp(0.5, 2.0);
+    Some(format!("atempo={clamped:.3}"))
+}
+
 #[tauri::command]
 pub async fn compress_video(
     app: AppHandle,
     state: State<'_, AppState>,
+    tracker: State<'_, TempTracker>,
     options: CompressOptions,
 ) -> Result<CompressResult, String> {
     if let Ok(mut cancelled) = state.cancelled.lock() {
         *cancelled = false;
     }
 
-    let trim_duration = (options.end_time - options.start_time).max(0.5);
+    let speed = if options.speed > 0.1 {
+        options.speed.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let raw_trim = (options.end_time - options.start_time).max(0.5);
+    let trim_duration = (raw_trim / speed).max(0.5);
     let plan = calculate_encoding_plan(
         trim_duration,
         options.target_size_mb,
@@ -366,21 +420,131 @@ pub async fn compress_video(
         options.src_fps,
     );
 
-    let mut vf_parts = vec![format!("scale=-2:'min(ih,{})'", plan.max_height)];
+    let mut base_vf = vec![format!("scale=-2:'min(ih,{})'", plan.max_height)];
     if plan.cap_fps_30 {
-        vf_parts.push("fps=30".to_string());
+        base_vf.push("fps=30".to_string());
     }
-    let vf = vf_parts.join(",");
+    let vf = build_video_filters(base_vf, options.rotate, speed)
+        .unwrap_or_else(|| "null".to_string());
+    let af = build_audio_filter(speed);
 
     let start_str = format!("{:.3}", options.start_time);
-    let dur_str = format!("{:.3}", trim_duration);
+    let dur_str = format!("{:.3}", raw_trim);
     let vb_str = format!("{}k", plan.video_bitrate_kbps);
 
     let pass_log_path = std::env::temp_dir().join(format!("klipz_pass_{}", std::process::id()));
+    tracker.track(PathBuf::from(format!("{}-0.log", pass_log_path.to_string_lossy())));
+    tracker.track(PathBuf::from(format!("{}-0.log.mbtree", pass_log_path.to_string_lossy())));
     let pass_log_str = pass_log_path.to_string_lossy().to_string();
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
     match options.mode.as_str() {
+        "convert" => {
+            let fmt = options
+                .target_format
+                .as_deref()
+                .unwrap_or("mp4")
+                .to_lowercase();
+            let mut conv_args = vec![
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                start_str,
+                "-i".into(),
+                options.input_path.clone(),
+                "-t".into(),
+                dur_str,
+            ];
+
+            if fmt == "mp3" || fmt == "m4a" {
+                conv_args.push("-vn".into());
+                if let Some(ref af_str) = af {
+                    conv_args.extend(["-af".into(), af_str.clone()]);
+                }
+                if fmt == "mp3" {
+                    conv_args.extend(["-c:a".into(), "libmp3lame".into(), "-b:a".into(), "192k".into()]);
+                } else {
+                    conv_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+                }
+            } else {
+                if let Some(vf_str) = build_video_filters(
+                    vec!["scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()],
+                    options.rotate,
+                    speed,
+                ) {
+                    conv_args.extend(["-vf".into(), vf_str]);
+                }
+
+                match fmt.as_str() {
+                    "avi" => {
+                        conv_args.extend(["-c:v".into(), "libxvid".into(), "-q:v".into(), "4".into()]);
+                    }
+                    "webm" => {
+                        conv_args.extend([
+                            "-c:v".into(),
+                            "libvpx-vp9".into(),
+                            "-crf".into(),
+                            "30".into(),
+                            "-b:v".into(),
+                            "0".into(),
+                            "-deadline".into(),
+                            "realtime".into(),
+                            "-cpu-used".into(),
+                            "4".into(),
+                        ]);
+                    }
+                    _ => {
+                        let hw = options.hw_encoder.as_deref().unwrap_or("");
+                        let use_hw = !hw.is_empty();
+                        conv_args.extend([
+                            "-c:v".into(),
+                            if use_hw { hw.into() } else { "libx264".into() },
+                        ]);
+                        if !use_hw {
+                            conv_args.extend(["-preset".into(), "fast".into(), "-crf".into(), "22".into()]);
+                        } else if hw == "h264_nvenc" {
+                            conv_args.extend(["-preset".into(), "p4".into(), "-cq".into(), "23".into()]);
+                        }
+                        conv_args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                    }
+                }
+
+                if options.mute || !options.has_audio {
+                    conv_args.push("-an".into());
+                } else {
+                    if let Some(ref af_str) = af {
+                        conv_args.extend(["-af".into(), af_str.clone()]);
+                    }
+                    match fmt.as_str() {
+                        "avi" => conv_args.extend(["-c:a".into(), "libmp3lame".into(), "-b:a".into(), "192k".into()]),
+                        "webm" => conv_args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]),
+                        _ => conv_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "160k".into()]),
+                    }
+                }
+
+                if fmt == "mp4" || fmt == "mov" {
+                    conv_args.extend(["-movflags".into(), "+faststart".into()]);
+                }
+            }
+
+            if options.strip_metadata {
+                conv_args.extend([
+                    "-map_metadata".into(),
+                    "-1".into(),
+                    "-map_chapters".into(),
+                    "-1".into(),
+                    "-fflags".into(),
+                    "+bitexact".into(),
+                ]);
+            }
+
+            conv_args.extend([
+                "-progress".into(),
+                "pipe:1".into(),
+                options.output_path.clone(),
+            ]);
+            run_ffmpeg_pass(&app, &state, conv_args, trim_duration, 1, 1).await?;
+        }
         "clean_meta" => {
             let clean_args = vec![
                 "-nostdin".into(),
@@ -443,8 +607,14 @@ pub async fn compress_video(
             run_ffmpeg_pass(&app, &state, copy_args, trim_duration, 1, 1).await?;
         }
         "gif" => {
-            let gif_filter =
-                "fps=12,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer";
+            let gif_base = vec![
+                "fps=12,scale='min(480,iw)':-1:flags=lanczos".to_string(),
+            ];
+            let pre_gif = build_video_filters(gif_base, options.rotate, speed)
+                .unwrap_or_else(|| "fps=12".to_string());
+            let gif_filter = format!(
+                "{pre_gif},split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer"
+            );
             let gif_args = vec![
                 "-nostdin".into(),
                 "-y".into(),
@@ -465,7 +635,12 @@ pub async fn compress_video(
             run_ffmpeg_pass(&app, &state, gif_args, trim_duration, 1, 1).await?;
         }
         "note" => {
-            let note_vf = "crop='min(iw,ih)':'min(iw,ih)',scale=640:640,fps=30";
+            let note_vf = build_video_filters(
+                vec!["crop='min(iw,ih)':'min(iw,ih)',scale=640:640,fps=30".to_string()],
+                options.rotate,
+                speed,
+            )
+            .unwrap();
             let hw = options.hw_encoder.as_deref().unwrap_or("");
             let use_hw = !hw.is_empty();
             let mut note_args = vec![
@@ -478,7 +653,7 @@ pub async fn compress_video(
                 "-t".into(),
                 dur_str,
                 "-vf".into(),
-                note_vf.into(),
+                note_vf,
                 "-c:v".into(),
                 if use_hw { hw.into() } else { "libx264".into() },
             ];
@@ -500,6 +675,9 @@ pub async fn compress_video(
             if plan.audio_bitrate_kbps == 0 {
                 note_args.push("-an".into());
             } else {
+                if let Some(ref af_str) = af {
+                    note_args.extend(["-af".into(), af_str.clone()]);
+                }
                 note_args.extend([
                     "-c:a".into(),
                     "aac".into(),
@@ -586,6 +764,9 @@ pub async fn compress_video(
             if plan.audio_bitrate_kbps == 0 {
                 pass2_args.push("-an".into());
             } else {
+                if let Some(ref af_str) = af {
+                    pass2_args.extend(["-af".into(), af_str.clone()]);
+                }
                 pass2_args.extend([
                     "-c:a".into(),
                     "aac".into(),
@@ -652,6 +833,9 @@ pub async fn compress_video(
             if plan.audio_bitrate_kbps == 0 {
                 single_args.push("-an".into());
             } else {
+                if let Some(ref af_str) = af {
+                    single_args.extend(["-af".into(), af_str.clone()]);
+                }
                 single_args.extend([
                     "-c:a".into(),
                     "aac".into(),
@@ -732,6 +916,7 @@ pub fn resolve_output_next_to_source(
     input_path: String,
     target_size_mb: f64,
     mode: Option<String>,
+    target_format: Option<String>,
 ) -> String {
     let input = PathBuf::from(&input_path);
     let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -749,14 +934,21 @@ pub fn resolve_output_next_to_source(
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty())
-        .unwrap_or("mp4");
+        .unwrap_or("mp4")
+        .to_string();
+
+    let fmt_ext = target_format
+        .as_deref()
+        .unwrap_or("mp4")
+        .to_lowercase();
 
     let (suffix, ext) = match mode.as_deref() {
         Some("clean_meta") => ("klipz_clean".to_string(), orig_ext),
-        Some("copy") => ("klipz_trim".to_string(), "mp4"),
-        Some("note") => ("klipz_circle".to_string(), "mp4"),
-        Some("gif") => ("klipz".to_string(), "gif"),
-        _ => (format!("klipz_{size_label}MB"), "mp4"),
+        Some("convert") => ("klipz_conv".to_string(), fmt_ext),
+        Some("copy") => ("klipz_trim".to_string(), "mp4".to_string()),
+        Some("note") => ("klipz_circle".to_string(), "mp4".to_string()),
+        Some("gif") => ("klipz".to_string(), "gif".to_string()),
+        _ => (format!("klipz_{size_label}MB"), "mp4".to_string()),
     };
 
     let mut candidate = parent.join(format!("{stem}_{suffix}.{ext}"));
@@ -771,6 +963,7 @@ pub fn resolve_output_next_to_source(
 #[tauri::command]
 pub async fn extract_preview_frame(
     app: AppHandle,
+    tracker: State<'_, TempTracker>,
     path: String,
     time_seconds: f64,
 ) -> Result<String, String> {
@@ -778,7 +971,9 @@ pub async fn extract_preview_frame(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let out_path = std::env::temp_dir().join(format!("klipz_preview_{}_{}.jpg", std::process::id(), stamp));
+    let out_path =
+        std::env::temp_dir().join(format!("klipz_preview_{}_{}.jpg", std::process::id(), stamp));
+    tracker.track(out_path.clone());
     let out_str = out_path.to_string_lossy().to_string();
     let t_str = format!("{:.2}", time_seconds.max(0.0));
 
@@ -810,4 +1005,73 @@ pub async fn extract_preview_frame(
     }
 
     Ok(out_str)
+}
+
+#[tauri::command]
+pub async fn extract_compare_frames(
+    app: AppHandle,
+    tracker: State<'_, TempTracker>,
+    before_path: String,
+    after_path: String,
+    before_time: f64,
+    after_time: f64,
+) -> Result<CompareFrames, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let before_out = std::env::temp_dir().join(format!(
+        "klipz_cmp_before_{}_{}.jpg",
+        std::process::id(),
+        stamp
+    ));
+    let after_out = std::env::temp_dir().join(format!(
+        "klipz_cmp_after_{}_{}.jpg",
+        std::process::id(),
+        stamp
+    ));
+    tracker.track(before_out.clone());
+    tracker.track(after_out.clone());
+
+    let before_str = before_out.to_string_lossy().to_string();
+    let after_str = after_out.to_string_lossy().to_string();
+
+    for (src, t, out) in [
+        (&before_path, before_time.max(0.0), &before_str),
+        (&after_path, after_time.max(0.0), &after_str),
+    ] {
+        let t_str = format!("{t:.2}");
+        let res = app
+            .shell()
+            .sidecar("ffmpeg")
+            .map_err(|e| format!("Failed to create ffmpeg sidecar: {e}"))?
+            .args([
+                "-nostdin",
+                "-y",
+                "-ss",
+                &t_str,
+                "-i",
+                src,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-q:v",
+                "2",
+                out,
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to extract compare frame: {e}"))?;
+
+        if !res.status.success() {
+            return Err("Failed to extract comparison frame".to_string());
+        }
+    }
+
+    Ok(CompareFrames {
+        before_path: before_str,
+        after_path: after_str,
+    })
 }

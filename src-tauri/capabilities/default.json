@@ -5,8 +5,11 @@
   "windows": ["main", "region-selector"],
   "permissions": [
     "core:default",
-    "core:window:allow-close",
+    "core:window:allow-minimize",
+    "core:window:allow-unminimize",
+    "core:window:allow-set-focus",
     "dialog:default",
+    "global-shortcut:default",
     "opener:default",
     {
       "identifier": "shell:allow-execute",

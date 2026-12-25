@@ -2,22 +2,33 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getVersion } from "@tauri-apps/api/app";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Camera,
+  Check,
   CheckCircle2,
   Circle,
+  Columns2,
+  Copy,
   Cpu,
   Crop,
   Film,
   FolderOpen,
+  Gauge,
   Image as ImageIcon,
   Languages,
+  Layers,
   Mic,
   Monitor,
+  Minimize2,
   RefreshCw,
+  Repeat,
+  RotateCw,
   Scissors,
   ShieldCheck,
   Sparkles,
@@ -30,9 +41,17 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import BeforeAfterModal from "./BeforeAfterModal";
+import ImageWorkspace, { ImageItem } from "./ImageWorkspace";
+import BatchQueue, { BatchVideoItem } from "./BatchQueue";
 
-type Mode = "compress" | "copy" | "note" | "gif" | "clean_meta";
+type Workspace = "video" | "batch" | "images";
+type Mode = "compress" | "copy" | "convert" | "note" | "gif" | "clean_meta";
 type Lang = "ru" | "en";
+
+const CONVERT_FORMATS = ["mp4", "avi", "mkv", "mov", "webm", "mp3", "m4a"] as const;
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "bmp", "avif", "tiff"]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "webm", "m4v", "ts", "flv"]);
 
 interface VideoMetadata {
   path: string;
@@ -88,18 +107,26 @@ interface MonitorInfo {
   is_primary: boolean;
 }
 
+interface CompareFrames {
+  before_path: string;
+  after_path: string;
+}
+
 const I18N = {
   ru: {
-    subtitle: "Обрезка и сжатие точно под размер",
-    chooseAnother: "Выбрать другое видео",
+    subtitle: "Видео, запись экрана и картинки",
+    wsVideo: "Видео",
+    wsBatch: "Очередь",
+    wsImages: "Картинки",
+    chooseAnother: "Другое видео",
     clearVideo: "Убрать видео",
     analyzing: "Анализирую видео...",
-    dropHint: "Перетащите видео сюда или нажмите для выбора",
-    dropSub: "MP4, MOV, MKV, AVI, WebM — локально, без облака",
+    dropHint: "Перетащите видео или картинку сюда",
+    dropSub: "1 видео → редактор · несколько → очередь · картинки → конвертер",
     previewAlt: "Превью кадра",
     loadingPreview: "Загружаю превью-кадр...",
     unsupportedPlayer: "Формат не поддерживается встроенным плеером",
-    previewFallback: "Превью-кадр (сжатие работает штатно)",
+    previewFallback: "Превью-кадр (обработка работает штатно)",
     from: "От",
     to: "До",
     segment: "Отрезок",
@@ -107,22 +134,27 @@ const I18N = {
     snapTo: "Досюда",
     snapTitle: "Взять текущее время плеера",
     modeCompress: "Сжать",
-    modeCopy: "Без перекод.",
-    modeNote: "Кружок 1:1",
+    modeCopy: "Обрезать",
+    modeConvert: "Формат",
+    modeNote: "Кружок",
     modeGif: "GIF",
-    modeCleanMeta: "Метаданные",
+    modeCleanMeta: "Мета",
     copyHint: "Мгновенная нарезка без потери качества (-c copy).",
+    convertHint: "Перекодирование в выбранный формат или извлечение аудио (MP3/M4A).",
     gifHint: "Оптимизированный GIF (12 fps, до 480p, палитра).",
     noteHint: "Квадратный кроп 640×640, 30 fps для Telegram-кружков.",
     cleanMetaHint:
-      "Мгновенно удаляет все метаданные (GPS, устройство, теги, главы) из всего файла без перекодирования и потери качества.",
+      "Мгновенно удаляет все метаданные (GPS, устройство, теги, главы) без перекодирования.",
     targetSize: "Целевой размер файла",
+    targetFormat: "Целевой формат",
     mb: "МБ",
     custom: "Свой",
     noAudio: "Без звука (больше битрейта картинке)",
     saveNext: "Сохранять рядом с исходником",
     stripMeta: "Удалять метаданные (GPS, устройство, теги)",
     hwAccel: "Аппаратное ускорение",
+    rotate: "Поворот",
+    speed: "Скорость",
     exact2Pass: "Точный (2-pass)",
     fast1Pass: "Быстрый (1-pass)",
     plan: "План кодирования:",
@@ -130,6 +162,7 @@ const I18N = {
       "Низкий битрейт: картинка может быть мыльной. Попробуйте обрезать короче или увеличить лимит МБ.",
     btnCompress: (mb: number) => `Сжать под ${mb} МБ`,
     btnCopy: "Обрезать мгновенно",
+    btnConvert: (fmt: string) => `Конвертировать в ${fmt.toUpperCase()}`,
     btnNote: (mb: number) => `Сделать кружок (${mb} МБ)`,
     btnGif: "Создать GIF",
     btnCleanMeta: "Удалить метаданные",
@@ -137,31 +170,44 @@ const I18N = {
     processing: "Обработка...",
     cancel: "Отменить",
     doneSize: "Готово! Итоговый размер:",
-    openFolder: "Открыть в папке",
+    openFolder: "В папку",
+    copyFile: "Копировать",
+    copiedFile: "Скопировано",
+    compareBtn: "До / После",
+    compareTitle: "Сравнение кадра До и После",
+    compareBefore: "Оригинал",
+    compareAfter: "Результат",
     dialogVideo: "Видео",
-    recBtn: "Запись экрана",
+    recBtn: "Запись",
     recFullScreen: "Весь экран",
     recRegion: "Область",
-    recNoAudio: "Без звука",
-    recStart: "Начать запись",
-    recStop: "Остановить",
-    recActive: "Идёт запись",
-    recOpening: "Открываю запись...",
+    recNoAudio: "Без микрофона",
+    recSysAudio: "Звук системы",
+    recMinimize: "Сворачивать",
+    recStart: "Записать",
+    recStop: "Стоп",
+    recActive: "Запись",
+    recOpening: "Сохраняю...",
     recClearRegion: "Сбросить область",
     recRefreshMic: "Обновить список микрофонов",
     recMonitor: "Монитор",
+    recHotkeyHint: "Ctrl+Shift+R",
+    updateAvailable: "Обновление",
   },
   en: {
-    subtitle: "Trim & compress to exact file size",
-    chooseAnother: "Choose another video",
+    subtitle: "Video, screen recorder & images",
+    wsVideo: "Video",
+    wsBatch: "Queue",
+    wsImages: "Images",
+    chooseAnother: "Other video",
     clearVideo: "Close video",
     analyzing: "Analyzing video...",
-    dropHint: "Drop a video here or click to browse",
-    dropSub: "MP4, MOV, MKV, AVI, WebM — 100% local, no cloud",
+    dropHint: "Drop video or image files here",
+    dropSub: "1 video → editor · multiple → batch queue · images → converter",
     previewAlt: "Frame preview",
     loadingPreview: "Loading preview frame...",
     unsupportedPlayer: "Format is not supported by built-in player",
-    previewFallback: "Preview frame (encoding works normally)",
+    previewFallback: "Preview frame (processing works normally)",
     from: "From",
     to: "To",
     segment: "Clip",
@@ -169,22 +215,27 @@ const I18N = {
     snapTo: "Here",
     snapTitle: "Use current player timestamp",
     modeCompress: "Compress",
-    modeCopy: "Fast Trim",
-    modeNote: "Circle 1:1",
+    modeCopy: "Trim",
+    modeConvert: "Format",
+    modeNote: "Circle",
     modeGif: "GIF",
-    modeCleanMeta: "Metadata",
+    modeCleanMeta: "Meta",
     copyHint: "Instant lossless trim without re-encoding (-c copy).",
+    convertHint: "Transcode to another format or extract audio (MP3/M4A).",
     gifHint: "Optimized GIF (12 fps, up to 480p, palettegen).",
     noteHint: "Square center crop 640×640, 30 fps for Telegram notes.",
     cleanMetaHint:
-      "Instantly strips all metadata (GPS, device, tags, chapters) from the entire file without re-encoding or quality loss.",
+      "Instantly strips all metadata (GPS, device, tags, chapters) without re-encoding.",
     targetSize: "Target file size",
+    targetFormat: "Target format",
     mb: "MB",
     custom: "Custom",
     noAudio: "Mute audio (more bitrate for video)",
     saveNext: "Save next to source file",
     stripMeta: "Strip metadata (GPS, device, tags)",
     hwAccel: "Hardware acceleration",
+    rotate: "Rotate",
+    speed: "Speed",
     exact2Pass: "Exact (2-pass)",
     fast1Pass: "Fast (1-pass)",
     plan: "Encoding plan:",
@@ -192,6 +243,7 @@ const I18N = {
       "Low bitrate: image may look soft. Try a shorter trim or higher MB limit.",
     btnCompress: (mb: number) => `Compress to ${mb} MB`,
     btnCopy: "Trim instantly",
+    btnConvert: (fmt: string) => `Convert to ${fmt.toUpperCase()}`,
     btnNote: (mb: number) => `Create circle (${mb} MB)`,
     btnGif: "Create GIF",
     btnCleanMeta: "Strip metadata",
@@ -199,23 +251,37 @@ const I18N = {
     processing: "Processing...",
     cancel: "Cancel",
     doneSize: "Done! Final size:",
-    openFolder: "Show in folder",
+    openFolder: "Folder",
+    copyFile: "Copy",
+    copiedFile: "Copied",
+    compareBtn: "Before / After",
+    compareTitle: "Before / After Frame Comparison",
+    compareBefore: "Original",
+    compareAfter: "Result",
     dialogVideo: "Video",
-    recBtn: "Record Screen",
+    recBtn: "Record",
     recFullScreen: "Full Screen",
     recRegion: "Region",
-    recNoAudio: "No audio",
-    recStart: "Start Recording",
+    recNoAudio: "No mic",
+    recSysAudio: "System audio",
+    recMinimize: "Minimize",
+    recStart: "Record",
     recStop: "Stop",
-    recActive: "Recording",
-    recOpening: "Opening recording...",
+    recActive: "REC",
+    recOpening: "Saving...",
     recClearRegion: "Clear region",
     recRefreshMic: "Refresh microphones",
     recMonitor: "Display",
+    recHotkeyHint: "Ctrl+Shift+R",
+    updateAvailable: "Update",
   },
 } as const;
 
 const PRESETS = [10, 25, 50];
+
+function getExt(path: string): string {
+  return path.split(".").pop()?.toLowerCase() ?? "";
+}
 
 function formatTime(seconds: number): string {
   const safe = Math.max(0, seconds);
@@ -256,6 +322,16 @@ function formatMB(bytes: number, lang: Lang): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} ${I18N[lang].mb}`;
 }
 
+function isNewerVersion(remote: string, local: string): boolean {
+  const r = remote.replace(/^v/i, "").split(".").map((n) => Number(n) || 0);
+  const l = local.replace(/^v/i, "").split(".").map((n) => Number(n) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((r[i] ?? 0) > (l[i] ?? 0)) return true;
+    if ((r[i] ?? 0) < (l[i] ?? 0)) return false;
+  }
+  return false;
+}
+
 export default function App() {
   const [lang, setLang] = useState<Lang>(() => {
     const saved = localStorage.getItem("klipz_lang");
@@ -263,6 +339,7 @@ export default function App() {
   });
   const t = I18N[lang];
 
+  const [workspace, setWorkspace] = useState<Workspace>("video");
   const [mode, setMode] = useState<Mode>("compress");
   const [video, setVideo] = useState<VideoMetadata | null>(null);
   const [startTime, setStartTime] = useState(0);
@@ -272,6 +349,10 @@ export default function App() {
   const [targetSizeMb, setTargetSizeMb] = useState<number>(25);
   const [customSize, setCustomSize] = useState<string>("25");
   const [isCustom, setIsCustom] = useState(false);
+  const [targetFormat, setTargetFormat] =
+    useState<(typeof CONVERT_FORMATS)[number]>("mp4");
+  const [rotate, setRotate] = useState<0 | 90 | 180 | 270>(0);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
   const [mute, setMute] = useState(false);
   const [twoPass, setTwoPass] = useState(true);
   const [saveNextToSource, setSaveNextToSource] = useState(true);
@@ -283,10 +364,23 @@ export default function App() {
   const [compressing, setCompressing] = useState(false);
   const [progress, setProgress] = useState<ProgressPayload | null>(null);
   const [result, setResult] = useState<CompressResult | null>(null);
+  const [copiedResult, setCopiedResult] = useState(false);
+  const [compareFrames, setCompareFrames] = useState<CompareFrames | null>(null);
+  const [loadingCompare, setLoadingCompare] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [playerError, setPlayerError] = useState(false);
   const [previewFramePath, setPreviewFramePath] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
+
+  // Batch & Image queues
+  const [batchItems, setBatchItems] = useState<BatchVideoItem[]>([]);
+  const [imageItems, setImageItems] = useState<ImageItem[]>([]);
+
+  // Update badge
+  const [latestRelease, setLatestRelease] = useState<{
+    tag: string;
+    url: string;
+  } | null>(null);
 
   // Screen recording state
   const [showRecorder, setShowRecorder] = useState(false);
@@ -300,10 +394,16 @@ export default function App() {
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [selectedMonitorIdx, setSelectedMonitorIdx] = useState<number>(0);
+  const [isWindows, setIsWindows] = useState(false);
+  const [systemAudio, setSystemAudio] = useState(false);
+  const [minimizeOnRecord, setMinimizeOnRecord] = useState(true);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const recRegionRef = useRef<CaptureRegion | null>(null);
   recRegionRef.current = recRegion;
+  const recordingRef = useRef(recording);
+  recordingRef.current = recording;
+  const toggleRecordRef = useRef<() => void>(() => {});
 
   const toggleLang = () => {
     const next: Lang = lang === "ru" ? "en" : "ru";
@@ -343,8 +443,10 @@ export default function App() {
   const loadVideoFile = async (filePath: string) => {
     setError(null);
     setResult(null);
+    setCompareFrames(null);
     setPlayerError(false);
     setPreviewFramePath(null);
+    setWorkspace("video");
     setLoadingProbe(true);
     try {
       const meta = await invoke<VideoMetadata>("probe_video", { path: filePath });
@@ -359,6 +461,73 @@ export default function App() {
     } finally {
       setLoadingProbe(false);
     }
+  };
+
+  const addBatchVideos = async (paths: string[]) => {
+    for (const p of paths) {
+      try {
+        const meta = await invoke<VideoMetadata>("probe_video", { path: p });
+        setBatchItems((prev) =>
+          prev.some((x) => x.path === meta.path)
+            ? prev
+            : [...prev, { ...meta, status: "pending" }]
+        );
+      } catch {
+        // skip unsupported
+      }
+    }
+  };
+
+  const addImages = async (paths: string[]) => {
+    for (const p of paths) {
+      try {
+        const meta = await invoke<{
+          path: string;
+          filename: string;
+          width: number;
+          height: number;
+          size_bytes: number;
+          codec: string;
+        }>("probe_image", { path: p });
+        setImageItems((prev) =>
+          prev.some((x) => x.path === meta.path)
+            ? prev
+            : [...prev, { ...meta, status: "idle" }]
+        );
+      } catch {
+        // skip unsupported
+      }
+    }
+  };
+
+  const handleDroppedPaths = async (paths: string[]) => {
+    if (paths.length === 0) return;
+    const imgs = paths.filter((p) => IMAGE_EXTS.has(getExt(p)));
+    const vids = paths.filter((p) => VIDEO_EXTS.has(getExt(p)));
+
+    if (imgs.length > 0 && vids.length === 0) {
+      setWorkspace("images");
+      await addImages(imgs);
+      return;
+    }
+
+    const targets = vids.length > 0 ? vids : paths;
+    if (targets.length > 1 || workspace === "batch") {
+      setWorkspace("batch");
+      await addBatchVideos(targets);
+    } else {
+      await loadVideoFile(targets[0]);
+    }
+  };
+
+  const handleClearVideo = () => {
+    setVideo(null);
+    setResult(null);
+    setCompareFrames(null);
+    setError(null);
+    setPlayerError(false);
+    setPreviewFramePath(null);
+    setProgress(null);
   };
 
   const refreshAudioDevices = async () => {
@@ -381,15 +550,6 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [recording]);
 
-  const handleClearVideo = () => {
-    setVideo(null);
-    setResult(null);
-    setError(null);
-    setPlayerError(false);
-    setPreviewFramePath(null);
-    setProgress(null);
-  };
-
   useEffect(() => {
     if (showRecorder && recRegion) {
       void invoke("preview_region_border", { region: recRegion }).catch(() => {});
@@ -411,6 +571,10 @@ export default function App() {
       })
       .catch(() => {});
 
+    invoke<boolean>("is_windows_platform")
+      .then((flag) => setIsWindows(flag))
+      .catch(() => {});
+
     void refreshAudioDevices();
 
     invoke<MonitorInfo[]>("list_monitors")
@@ -421,17 +585,45 @@ export default function App() {
       })
       .catch(() => {});
 
+    // Check latest GitHub Release
+    Promise.all([
+      getVersion().catch(() => "0.7.0"),
+      fetch("https://api.github.com/repos/pirotehnikng-cloud/Klipz/releases/latest")
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]).then(([curVer, rel]) => {
+      if (rel?.tag_name && isNewerVersion(rel.tag_name, curVer)) {
+        setLatestRelease({
+          tag: rel.tag_name,
+          url:
+            rel.html_url ||
+            "https://github.com/pirotehnikng-cloud/Klipz/releases",
+        });
+      }
+    });
+
+    // Global shortcut Ctrl+Shift+R
+    register("CommandOrControl+Shift+R", (ev) => {
+      if (ev.state === "Pressed") {
+        toggleRecordRef.current();
+      }
+    }).catch(() => {});
+
     listen<CaptureRegion>("region-selected", (event) => {
       setRecRegion(event.payload);
       setShowRecorder(true);
-      void invoke("preview_region_border", { region: event.payload }).catch(() => {});
+      void invoke("preview_region_border", { region: event.payload }).catch(
+        () => {}
+      );
     }).then((fn) => {
       unlistenRegion = fn;
     });
 
     listen("region-cancelled", () => {
       if (recRegionRef.current) {
-        void invoke("preview_region_border", { region: recRegionRef.current }).catch(() => {});
+        void invoke("preview_region_border", {
+          region: recRegionRef.current,
+        }).catch(() => {});
       }
     }).then((fn) => {
       unlistenRegionCancel = fn;
@@ -451,9 +643,9 @@ export default function App() {
           setIsDragging(true);
         } else if (event.payload.type === "drop") {
           setIsDragging(false);
-          const first = event.payload.paths?.[0];
-          if (first) {
-            void loadVideoFile(first);
+          const dropped = event.payload.paths ?? [];
+          if (dropped.length > 0) {
+            void handleDroppedPaths(dropped);
           }
         } else {
           setIsDragging(false);
@@ -475,6 +667,7 @@ export default function App() {
       unlistenRegion?.();
       unlistenRegionCancel?.();
       unlistenRecErr?.();
+      void unregister("CommandOrControl+Shift+R").catch(() => {});
     };
   }, []);
 
@@ -502,6 +695,8 @@ export default function App() {
           region: recRegion,
           monitor: activeMonitor,
           audio_device: selectedAudioDevice || null,
+          system_audio: systemAudio,
+          minimize_on_record: minimizeOnRecord,
         },
       });
       setRecording(true);
@@ -526,26 +721,36 @@ export default function App() {
     }
   };
 
-  const handleSelectFile = async () => {
-    const selected = await open({
-      multiple: false,
-      filters: [
-        {
-          name: t.dialogVideo,
-          extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v"],
-        },
-      ],
-    });
-    if (typeof selected === "string") {
-      await loadVideoFile(selected);
+  toggleRecordRef.current = () => {
+    if (recordingRef.current) {
+      void handleStopRecording();
+    } else {
+      setShowRecorder(true);
+      void handleStartRecording();
     }
   };
 
-  const trimDuration = Math.max(0.5, endTime - startTime);
+  const handleSelectFile = async () => {
+    const selected = await open({
+      multiple: true,
+      filters: [
+        {
+          name: t.dialogVideo,
+          extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v", "png", "jpg", "jpeg", "webp"],
+        },
+      ],
+    });
+    if (Array.isArray(selected) && selected.length > 0) {
+      await handleDroppedPaths(selected);
+    } else if (typeof selected === "string") {
+      await handleDroppedPaths([selected]);
+    }
+  };
+
+  const trimDuration = Math.max(0.5, (endTime - startTime) / playbackSpeed);
 
   const estimate = useMemo(() => {
-    if (!video || mode === "copy" || mode === "gif" || mode === "clean_meta")
-      return null;
+    if (!video || mode !== "compress" && mode !== "note") return null;
     const targetKb = targetSizeMb * 8192;
     const totalKbps = (targetKb * 0.93) / trimDuration;
     const audioKbps = mute || !video.has_audio ? 0 : totalKbps > 1500 ? 128 : 96;
@@ -563,7 +768,14 @@ export default function App() {
   }, [video, mode, targetSizeMb, trimDuration, mute]);
 
   const activeHwEncoder =
-    hwInfo && useHwAccel && (mode === "note" || (mode === "compress" && !twoPass))
+    hwInfo &&
+    useHwAccel &&
+    (mode === "note" ||
+      (mode === "compress" && !twoPass) ||
+      (mode === "convert" &&
+        (targetFormat === "mp4" ||
+          targetFormat === "mkv" ||
+          targetFormat === "mov")))
       ? hwInfo.encoder
       : null;
 
@@ -571,6 +783,7 @@ export default function App() {
     if (!video) return;
     setError(null);
     setResult(null);
+    setCompareFrames(null);
 
     let outputPath: string | null = null;
     if (saveNextToSource) {
@@ -578,13 +791,20 @@ export default function App() {
         inputPath: video.path,
         targetSizeMb,
         mode,
+        targetFormat: mode === "convert" ? targetFormat : null,
       });
     } else {
       const baseName = video.filename.replace(/\.[^.]+$/, "");
       const origExt =
         video.filename.split(".").pop()?.toLowerCase() || "mp4";
       const ext =
-        mode === "gif" ? "gif" : mode === "clean_meta" ? origExt : "mp4";
+        mode === "gif"
+          ? "gif"
+          : mode === "clean_meta"
+            ? origExt
+            : mode === "convert"
+              ? targetFormat
+              : "mp4";
       const suffix =
         mode === "copy"
           ? "trim"
@@ -594,15 +814,12 @@ export default function App() {
               ? "clip"
               : mode === "clean_meta"
                 ? "clean"
-                : `${targetSizeMb}MB`;
+                : mode === "convert"
+                  ? "conv"
+                  : `${targetSizeMb}MB`;
       outputPath = await save({
         defaultPath: `${baseName}_klipz_${suffix}.${ext}`,
-        filters: [
-          {
-            name: ext.toUpperCase(),
-            extensions: [ext],
-          },
-        ],
+        filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
       });
     }
 
@@ -635,6 +852,9 @@ export default function App() {
           mode,
           hw_encoder: activeHwEncoder,
           strip_metadata: stripMetadata,
+          rotate,
+          speed: playbackSpeed,
+          target_format: mode === "convert" ? targetFormat : null,
         },
       });
       setResult(res);
@@ -647,6 +867,37 @@ export default function App() {
 
   const handleCancel = async () => {
     await invoke("cancel_compression");
+  };
+
+  const handleCopyResult = async () => {
+    if (!result) return;
+    try {
+      await invoke("copy_file_to_clipboard", { path: result.output_path });
+      setCopiedResult(true);
+      window.setTimeout(() => setCopiedResult(false), 2000);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleOpenCompare = async () => {
+    if (!video || !result) return;
+    setLoadingCompare(true);
+    try {
+      const midOriginal = startTime + (endTime - startTime) * 0.5;
+      const midAfter = ((endTime - startTime) * 0.5) / playbackSpeed;
+      const frames = await invoke<CompareFrames>("extract_compare_frames", {
+        beforePath: video.path,
+        afterPath: result.output_path,
+        beforeTime: midOriginal,
+        afterTime: midAfter,
+      });
+      setCompareFrames(frames);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoadingCompare(false);
+    }
   };
 
   const overallPercent = useMemo(() => {
@@ -662,34 +913,94 @@ export default function App() {
   const primaryButtonText =
     mode === "copy"
       ? t.btnCopy
-      : mode === "note"
-        ? t.btnNote(targetSizeMb)
-        : mode === "gif"
-          ? t.btnGif
-          : mode === "clean_meta"
-            ? t.btnCleanMeta
-            : t.btnCompress(targetSizeMb);
+      : mode === "convert"
+        ? t.btnConvert(targetFormat)
+        : mode === "note"
+          ? t.btnNote(targetSizeMb)
+          : mode === "gif"
+            ? t.btnGif
+            : mode === "clean_meta"
+              ? t.btnCleanMeta
+              : t.btnCompress(targetSizeMb);
+
+  const canCompare =
+    result &&
+    mode !== "clean_meta" &&
+    mode !== "copy" &&
+    targetFormat !== "mp3" &&
+    targetFormat !== "m4a";
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
       {/* Header */}
-      <header className="border-b border-zinc-800/80 px-6 py-3.5 flex items-center justify-between bg-zinc-950/80 backdrop-blur">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-lg shadow-emerald-500/20">
-            <Scissors className="w-4 h-4 text-zinc-950 stroke-[2.5]" />
+      <header className="border-b border-zinc-800/80 px-5 py-3 flex items-center justify-between gap-3 bg-zinc-950/80 backdrop-blur flex-wrap">
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-lg shadow-emerald-500/20">
+              <Scissors className="w-4 h-4 text-zinc-950 stroke-[2.5]" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold tracking-tight leading-none">
+                Klipz
+              </h1>
+              <p className="text-[11px] text-zinc-400 mt-0.5">{t.subtitle}</p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-base font-semibold tracking-tight leading-none">
-              Klipz
-            </h1>
-            <p className="text-[11px] text-zinc-400 mt-0.5">{t.subtitle}</p>
+
+          {/* Workspace switcher */}
+          <div className="flex items-center gap-1 bg-zinc-900 border border-zinc-800 rounded-xl p-1 text-xs ml-2">
+            {(
+              [
+                { id: "video", label: t.wsVideo, icon: Film },
+                {
+                  id: "batch",
+                  label:
+                    batchItems.length > 0
+                      ? `${t.wsBatch} (${batchItems.length})`
+                      : t.wsBatch,
+                  icon: Layers,
+                },
+                {
+                  id: "images",
+                  label:
+                    imageItems.length > 0
+                      ? `${t.wsImages} (${imageItems.length})`
+                      : t.wsImages,
+                  icon: ImageIcon,
+                },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                onClick={() => setWorkspace(id)}
+                className={`px-2.5 py-1 rounded-lg flex items-center gap-1.5 transition cursor-pointer ${
+                  workspace === id
+                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                    : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {label}
+              </button>
+            ))}
           </div>
         </div>
 
         <div className="flex items-center gap-2">
+          {latestRelease && (
+            <button
+              onClick={() => void openUrl(latestRelease.url)}
+              className="text-xs px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 transition cursor-pointer flex items-center gap-1.5"
+            >
+              <ArrowUpCircle className="w-3.5 h-3.5" />
+              {t.updateAvailable} {latestRelease.tag}
+            </button>
+          )}
+
           <button
             onClick={() => setShowRecorder((v) => !v)}
             disabled={compressing}
+            title={t.recHotkeyHint}
             className={`text-xs px-2.5 py-1.5 rounded-lg border transition cursor-pointer flex items-center gap-1.5 disabled:opacity-40 ${
               recording
                 ? "bg-red-500/20 border-red-500/60 text-red-300"
@@ -713,7 +1024,7 @@ export default function App() {
             {lang.toUpperCase()}
           </button>
 
-          {video && (
+          {workspace === "video" && video && (
             <>
               <button
                 onClick={handleSelectFile}
@@ -830,7 +1141,7 @@ export default function App() {
                   disabled={recording}
                   value={selectedAudioDevice}
                   onChange={(e) => setSelectedAudioDevice(e.target.value)}
-                  className="bg-transparent text-zinc-200 focus:outline-none max-w-[180px] text-xs cursor-pointer"
+                  className="bg-transparent text-zinc-200 focus:outline-none max-w-[150px] text-xs cursor-pointer"
                 >
                   <option value="" className="bg-zinc-950">
                     {t.recNoAudio}
@@ -853,9 +1164,42 @@ export default function App() {
                   />
                 </button>
               </div>
+
+              {isWindows && (
+                <button
+                  type="button"
+                  disabled={recording}
+                  onClick={() => setSystemAudio((v) => !v)}
+                  className={`text-xs px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer disabled:opacity-40 ${
+                    systemAudio
+                      ? "bg-emerald-500/20 border-emerald-500/60 text-emerald-300"
+                      : "bg-zinc-950 border-zinc-800 text-zinc-400"
+                  }`}
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  {t.recSysAudio}
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={recording}
+                onClick={() => setMinimizeOnRecord((v) => !v)}
+                className={`text-xs px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer disabled:opacity-40 ${
+                  minimizeOnRecord
+                    ? "bg-emerald-500/20 border-emerald-500/60 text-emerald-300"
+                    : "bg-zinc-950 border-zinc-800 text-zinc-400"
+                }`}
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                {t.recMinimize}
+              </button>
             </div>
 
             <div className="flex items-center gap-2">
+              <span className="text-[10px] font-mono text-zinc-500 hidden sm:inline">
+                {t.recHotkeyHint}
+              </span>
               {!recording ? (
                 <button
                   type="button"
@@ -882,7 +1226,37 @@ export default function App() {
           </div>
         )}
 
-        {!video ? (
+        {workspace === "batch" ? (
+          <BatchQueue
+            lang={lang}
+            items={batchItems}
+            onAddFiles={(paths) => void addBatchVideos(paths)}
+            onRemoveItem={(p) =>
+              setBatchItems((prev) => prev.filter((x) => x.path !== p))
+            }
+            onClearAll={() => setBatchItems([])}
+            onUpdateItem={(p, patch) =>
+              setBatchItems((prev) =>
+                prev.map((x) => (x.path === p ? { ...x, ...patch } : x))
+              )
+            }
+          />
+        ) : workspace === "images" ? (
+          <ImageWorkspace
+            lang={lang}
+            items={imageItems}
+            onAddFiles={(paths) => void addImages(paths)}
+            onRemoveItem={(p) =>
+              setImageItems((prev) => prev.filter((x) => x.path !== p))
+            }
+            onClearAll={() => setImageItems([])}
+            onUpdateItem={(p, patch) =>
+              setImageItems((prev) =>
+                prev.map((x) => (x.path === p ? { ...x, ...patch } : x))
+              )
+            }
+          />
+        ) : !video ? (
           <div
             onClick={handleSelectFile}
             className={`flex-1 min-h-[380px] rounded-2xl border-2 border-dashed transition flex flex-col items-center justify-center gap-4 cursor-pointer p-8 ${
@@ -1106,11 +1480,12 @@ export default function App() {
             <div className="lg:col-span-5 flex flex-col gap-4">
               <div className="rounded-xl bg-zinc-900/70 border border-zinc-800 p-4 flex flex-col gap-4">
                 {/* Mode Tabs */}
-                <div className="grid grid-cols-5 gap-1 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
+                <div className="grid grid-cols-6 gap-1 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
                   {(
                     [
                       { id: "compress", label: t.modeCompress, icon: Sparkles },
                       { id: "copy", label: t.modeCopy, icon: Scissors },
+                      { id: "convert", label: t.modeConvert, icon: Repeat },
                       { id: "note", label: t.modeNote, icon: Circle },
                       { id: "gif", label: t.modeGif, icon: ImageIcon },
                       { id: "clean_meta", label: t.modeCleanMeta, icon: ShieldCheck },
@@ -1133,11 +1508,37 @@ export default function App() {
                   ))}
                 </div>
 
-                {/* Mode hint for copy/gif/note */}
                 {mode === "copy" && (
                   <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2">
                     {t.copyHint}
                   </p>
+                )}
+                {mode === "convert" && (
+                  <div>
+                    <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2 mb-3">
+                      {t.convertHint}
+                    </p>
+                    <label className="text-xs font-medium text-zinc-300 block mb-2">
+                      {t.targetFormat}
+                    </label>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {CONVERT_FORMATS.map((fmt) => (
+                        <button
+                          key={fmt}
+                          type="button"
+                          disabled={compressing}
+                          onClick={() => setTargetFormat(fmt)}
+                          className={`py-1.5 rounded-lg text-xs font-semibold uppercase border transition cursor-pointer ${
+                            targetFormat === fmt
+                              ? "bg-emerald-500/20 border-emerald-500 text-emerald-300"
+                              : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                          }`}
+                        >
+                          {fmt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 )}
                 {mode === "gif" && (
                   <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2">
@@ -1218,36 +1619,99 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Options */}
-                <div className="flex flex-col gap-2.5 pt-2 border-t border-zinc-800/80">
-                  {mode !== "gif" && mode !== "clean_meta" && (
-                    <button
-                      type="button"
-                      disabled={compressing || !video.has_audio}
-                      onClick={() => setMute((m) => !m)}
-                      className="flex items-center justify-between px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs cursor-pointer disabled:opacity-50"
-                    >
-                      <span className="flex items-center gap-2 text-zinc-300">
-                        {mute ? (
-                          <VolumeX className="w-4 h-4 text-zinc-500" />
-                        ) : (
-                          <Volume2 className="w-4 h-4 text-emerald-400" />
-                        )}
-                        {t.noAudio}
-                      </span>
-                      <span
-                        className={`w-8 h-4 rounded-full transition relative shrink-0 ${
-                          mute ? "bg-emerald-500" : "bg-zinc-700"
-                        }`}
-                      >
-                        <span
-                          className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-all ${
-                            mute ? "left-4.5" : "left-0.5"
-                          }`}
-                        />
-                      </span>
-                    </button>
+                {/* Rotate & Speed controls */}
+                {mode !== "copy" &&
+                  mode !== "clean_meta" &&
+                  !(mode === "convert" && (targetFormat === "mp3" || targetFormat === "m4a")) && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs">
+                        <span className="flex items-center gap-1.5 text-zinc-400">
+                          <RotateCw className="w-3.5 h-3.5 text-emerald-400" />
+                          {t.rotate}
+                        </span>
+                        <select
+                          disabled={compressing}
+                          value={rotate}
+                          onChange={(e) =>
+                            setRotate(Number(e.target.value) as 0 | 90 | 180 | 270)
+                          }
+                          className="bg-transparent font-mono text-zinc-200 focus:outline-none cursor-pointer"
+                        >
+                          <option value={0} className="bg-zinc-950">
+                            0°
+                          </option>
+                          <option value={90} className="bg-zinc-950">
+                            90°
+                          </option>
+                          <option value={180} className="bg-zinc-950">
+                            180°
+                          </option>
+                          <option value={270} className="bg-zinc-950">
+                            270°
+                          </option>
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs">
+                        <span className="flex items-center gap-1.5 text-zinc-400">
+                          <Gauge className="w-3.5 h-3.5 text-emerald-400" />
+                          {t.speed}
+                        </span>
+                        <select
+                          disabled={compressing}
+                          value={playbackSpeed}
+                          onChange={(e) => setPlaybackSpeed(Number(e.target.value))}
+                          className="bg-transparent font-mono text-zinc-200 focus:outline-none cursor-pointer"
+                        >
+                          <option value={0.5} className="bg-zinc-950">
+                            0.5x
+                          </option>
+                          <option value={1} className="bg-zinc-950">
+                            1.0x
+                          </option>
+                          <option value={1.5} className="bg-zinc-950">
+                            1.5x
+                          </option>
+                          <option value={2} className="bg-zinc-950">
+                            2.0x
+                          </option>
+                        </select>
+                      </div>
+                    </div>
                   )}
+
+                {/* Options */}
+                <div className="flex flex-col gap-2 pt-2 border-t border-zinc-800/80">
+                  {mode !== "gif" &&
+                    mode !== "clean_meta" &&
+                    !(mode === "convert" && (targetFormat === "mp3" || targetFormat === "m4a")) && (
+                      <button
+                        type="button"
+                        disabled={compressing || !video.has_audio}
+                        onClick={() => setMute((m) => !m)}
+                        className="flex items-center justify-between px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs cursor-pointer disabled:opacity-50"
+                      >
+                        <span className="flex items-center gap-2 text-zinc-300">
+                          {mute ? (
+                            <VolumeX className="w-4 h-4 text-zinc-500" />
+                          ) : (
+                            <Volume2 className="w-4 h-4 text-emerald-400" />
+                          )}
+                          {t.noAudio}
+                        </span>
+                        <span
+                          className={`w-8 h-4 rounded-full transition relative shrink-0 ${
+                            mute ? "bg-emerald-500" : "bg-zinc-700"
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-all ${
+                              mute ? "left-4.5" : "left-0.5"
+                            }`}
+                          />
+                        </span>
+                      </button>
+                    )}
 
                   <button
                     type="button"
@@ -1332,7 +1796,12 @@ export default function App() {
                   )}
 
                   {hwInfo &&
-                    (mode === "note" || (mode === "compress" && !twoPass)) && (
+                    (mode === "note" ||
+                      (mode === "compress" && !twoPass) ||
+                      (mode === "convert" &&
+                        (targetFormat === "mp4" ||
+                          targetFormat === "mkv" ||
+                          targetFormat === "mov"))) && (
                       <button
                         type="button"
                         disabled={compressing}
@@ -1424,13 +1893,36 @@ export default function App() {
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
                     {t.doneSize} {formatMB(result.final_size_bytes, lang)}
                   </div>
-                  <button
-                    onClick={() => revealItemInDir(result.output_path)}
-                    className="w-full py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-medium text-emerald-200 flex items-center justify-center gap-1.5 cursor-pointer transition"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    {t.openFolder}
-                  </button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={() => void revealItemInDir(result.output_path)}
+                      className="py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-medium text-emerald-200 flex items-center justify-center gap-1.5 cursor-pointer transition"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      {t.openFolder}
+                    </button>
+                    <button
+                      onClick={() => void handleCopyResult()}
+                      className="py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 flex items-center justify-center gap-1.5 cursor-pointer transition"
+                    >
+                      {copiedResult ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      {copiedResult ? t.copiedFile : t.copyFile}
+                    </button>
+                  </div>
+                  {canCompare && (
+                    <button
+                      disabled={loadingCompare}
+                      onClick={() => void handleOpenCompare()}
+                      className="w-full py-1.5 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-300 flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                    >
+                      <Columns2 className="w-3.5 h-3.5 text-emerald-400" />
+                      {t.compareBtn}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1443,6 +1935,17 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {compareFrames && (
+        <BeforeAfterModal
+          beforePath={compareFrames.before_path}
+          afterPath={compareFrames.after_path}
+          beforeLabel={t.compareBefore}
+          afterLabel={t.compareAfter}
+          title={t.compareTitle}
+          onClose={() => setCompareFrames(null)}
+        />
+      )}
     </div>
   );
 }

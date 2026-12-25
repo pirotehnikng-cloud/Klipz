@@ -1,3 +1,4 @@
+use crate::utils::TempTracker;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,10 @@ pub struct RecordingOptions {
     pub region: Option<CaptureRegion>,
     pub monitor: Option<MonitorInfo>,
     pub audio_device: Option<String>,
+    #[serde(default)]
+    pub system_audio: bool,
+    #[serde(default)]
+    pub minimize_on_record: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -58,6 +63,9 @@ pub struct RecorderState {
     pub selector_bg: Arc<Mutex<Option<String>>>,
     pub pending_region: Arc<Mutex<Option<CaptureRegion>>>,
     pub selector_monitor: Arc<Mutex<Option<MonitorInfo>>>,
+    pub has_mic_audio: Arc<Mutex<bool>>,
+    #[cfg(target_os = "windows")]
+    pub sys_audio: Arc<Mutex<Option<crate::sys_audio_win::SysAudioCapture>>>,
 }
 
 impl Default for RecorderState {
@@ -71,6 +79,9 @@ impl Default for RecorderState {
             selector_bg: Arc::new(Mutex::new(None)),
             pending_region: Arc::new(Mutex::new(None)),
             selector_monitor: Arc::new(Mutex::new(None)),
+            has_mic_audio: Arc::new(Mutex::new(false)),
+            #[cfg(target_os = "windows")]
+            sys_audio: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -202,9 +213,15 @@ pub async fn list_audio_devices(app: AppHandle) -> Result<Vec<AudioDevice>, Stri
 }
 
 #[tauri::command]
+pub fn is_windows_platform() -> bool {
+    cfg!(target_os = "windows")
+}
+
+#[tauri::command]
 pub async fn start_recording(
     app: AppHandle,
     state: State<'_, RecorderState>,
+    tracker: State<'_, TempTracker>,
     options: RecordingOptions,
 ) -> Result<String, String> {
     {
@@ -216,9 +233,10 @@ pub async fn start_recording(
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
     let out_path = std::env::temp_dir().join(format!("klipz_rec_{stamp}.mp4"));
+    tracker.track(out_path.clone());
     let out_str = out_path.to_string_lossy().to_string();
     let fps = options.fps.clamp(10, 60);
     let fps_str = fps.to_string();
@@ -332,16 +350,39 @@ pub async fn start_recording(
         "yuv420p".into(),
     ]);
 
-    if options
+    let has_mic = options
         .audio_device
         .as_deref()
         .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+
+    if has_mic {
         args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
     }
 
     args.extend(["-movflags".into(), "+faststart".into(), out_str.clone()]);
+
+    if options.minimize_on_record {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.minimize();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if options.system_audio {
+        let wav_path = std::env::temp_dir().join(format!("klipz_sys_audio_{stamp}.wav"));
+        tracker.track(wav_path.clone());
+        match crate::sys_audio_win::SysAudioCapture::start(wav_path) {
+            Ok(cap) => {
+                if let Ok(mut sa) = state.sys_audio.lock() {
+                    *sa = Some(cap);
+                }
+            }
+            Err(e) => {
+                eprintln!("System audio capture unavailable: {e}");
+            }
+        }
+    }
 
     let (mut rx, child) = app
         .shell()
@@ -358,6 +399,8 @@ pub async fn start_recording(
         *child_guard = Some(child);
         let mut path_guard = state.output_path.lock().map_err(|e| e.to_string())?;
         *path_guard = Some(out_path.clone());
+        let mut mic_guard = state.has_mic_audio.lock().map_err(|e| e.to_string())?;
+        *mic_guard = has_mic;
         let mut tx_guard = state.done_tx.lock().map_err(|e| e.to_string())?;
         *tx_guard = Some(tx);
         let mut rx_guard = state.done_rx.lock().map_err(|e| e.to_string())?;
@@ -425,7 +468,10 @@ pub async fn start_recording(
 }
 
 #[tauri::command]
-pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, String> {
+pub async fn stop_recording(
+    app: AppHandle,
+    state: State<'_, RecorderState>,
+) -> Result<String, String> {
     let maybe_child = {
         let mut guard = state.child.lock().map_err(|e| e.to_string())?;
         guard.take()
@@ -436,6 +482,14 @@ pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, S
         guard
             .clone()
             .ok_or_else(|| "No active recording output path".to_string())?
+    };
+
+    let has_mic = state.has_mic_audio.lock().map(|g| *g).unwrap_or(false);
+
+    #[cfg(target_os = "windows")]
+    let sys_wav_path = {
+        let cap = state.sys_audio.lock().ok().and_then(|mut g| g.take());
+        cap.map(|c| c.stop())
     };
 
     if let Some(mut child) = maybe_child {
@@ -458,9 +512,86 @@ pub async fn stop_recording(state: State<'_, RecorderState>) -> Result<String, S
 
     hide_region_border(&state.border_thread_id);
 
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+
     if !output_path.exists() {
         return Err("Recording file was not created".to_string());
     }
+
+    #[cfg(target_os = "windows")]
+    if let Some(wav_path) = sys_wav_path {
+        if wav_path.exists() && std::fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0) > 44 {
+            let merged_path = output_path.with_extension("merged.mp4");
+            let vid_str = output_path.to_string_lossy().to_string();
+            let wav_str = wav_path.to_string_lossy().to_string();
+            let merged_str = merged_path.to_string_lossy().to_string();
+
+            let mux_args: Vec<String> = if has_mic {
+                vec![
+                    "-nostdin".into(),
+                    "-y".into(),
+                    "-i".into(),
+                    vid_str.clone(),
+                    "-i".into(),
+                    wav_str.clone(),
+                    "-filter_complex".into(),
+                    "[0:a][1:a]amix=inputs=2:duration=shortest[aout]".into(),
+                    "-map".into(),
+                    "0:v".into(),
+                    "-map".into(),
+                    "[aout]".into(),
+                    "-c:v".into(),
+                    "copy".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "160k".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                    merged_str.clone(),
+                ]
+            } else {
+                vec![
+                    "-nostdin".into(),
+                    "-y".into(),
+                    "-i".into(),
+                    vid_str.clone(),
+                    "-i".into(),
+                    wav_str.clone(),
+                    "-map".into(),
+                    "0:v".into(),
+                    "-map".into(),
+                    "1:a".into(),
+                    "-c:v".into(),
+                    "copy".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "160k".into(),
+                    "-shortest".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                    merged_str.clone(),
+                ]
+            };
+
+            if let Ok(cmd) = app.shell().sidecar("ffmpeg") {
+                if let Ok(out) = cmd.args(mux_args).output().await {
+                    if out.status.success() && merged_path.exists() {
+                        let _ = std::fs::remove_file(&output_path);
+                        let _ = std::fs::rename(&merged_path, &output_path);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = has_mic;
 
     Ok(output_path.to_string_lossy().to_string())
 }
@@ -539,12 +670,17 @@ pub fn get_selector_init(state: State<'_, RecorderState>) -> Result<SelectorInit
     })
 }
 
-async fn capture_screen_snapshot(app: &AppHandle, mon: &MonitorInfo) -> Option<String> {
+async fn capture_screen_snapshot(
+    app: &AppHandle,
+    tracker: &TempTracker,
+    mon: &MonitorInfo,
+) -> Option<String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let out_path = std::env::temp_dir().join(format!("klipz_sel_bg_{stamp}.jpg"));
+    tracker.track(out_path.clone());
     let out_str = out_path.to_string_lossy().to_string();
 
     let mut args: Vec<String> = vec!["-nostdin".into(), "-y".into()];
@@ -612,6 +748,7 @@ async fn capture_screen_snapshot(app: &AppHandle, mon: &MonitorInfo) -> Option<S
 pub async fn open_region_selector(
     app: AppHandle,
     state: State<'_, RecorderState>,
+    tracker: State<'_, TempTracker>,
     monitor_index: Option<usize>,
     current_region: Option<CaptureRegion>,
 ) -> Result<(), String> {
@@ -629,7 +766,7 @@ pub async fn open_region_selector(
         .or_else(|| monitors.into_iter().next())
         .ok_or_else(|| "No monitors detected".to_string())?;
 
-    let bg = capture_screen_snapshot(&app, &target_mon).await;
+    let bg = capture_screen_snapshot(&app, &tracker, &target_mon).await;
     if let Ok(mut g) = state.selector_bg.lock() {
         *g = bg;
     }
