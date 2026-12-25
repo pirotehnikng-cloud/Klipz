@@ -131,7 +131,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-15-intel
             target: aarch64-apple-darwin
           - platform: macos-15-intel
             target: x86_64-apple-darwin
@@ -238,7 +238,10 @@ jobs:
           echo "Files to upload:"
           printf '%s\n' "${FILES[@]}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists, uploading assets..."
+            echo "Release $TAG exists, cleaning mismatched assets and uploading..."
+            gh release view "$TAG" --json assets --jq '.assets[].name' | grep '_0\.6\.3_' | while read -r old; do
+              gh release delete-asset "$TAG" "$old" --yes || true
+            done
             gh release upload "$TAG" "${FILES[@]}" --clobber
           else
             echo "Creating release $TAG..."
