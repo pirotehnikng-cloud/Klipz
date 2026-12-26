@@ -20,6 +20,14 @@ pub struct VideoMetadata {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct NormRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CompressOptions {
     pub input_path: String,
     pub output_path: String,
@@ -44,6 +52,25 @@ pub struct CompressOptions {
     pub speed: f64,
     #[serde(default)]
     pub target_format: Option<String>,
+    #[serde(default)]
+    pub crop_rect: Option<NormRect>,
+    #[serde(default)]
+    pub blur_rect: Option<NormRect>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct MetadataTag {
+    pub scope: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct MetadataReport {
+    pub filename: String,
+    pub format_name: String,
+    pub chapters_count: usize,
+    pub tags: Vec<MetadataTag>,
 }
 
 fn default_mode() -> String {
@@ -364,12 +391,32 @@ async fn run_ffmpeg_pass(
     Ok(())
 }
 
+fn resolve_pixel_rect(r: &NormRect, src_w: u32, src_h: u32) -> (u32, u32, u32, u32) {
+    let sw = src_w.max(16);
+    let sh = src_h.max(16);
+    let x = ((r.x.clamp(0.0, 0.95) * sw as f64).round() as u32) & !1;
+    let y = ((r.y.clamp(0.0, 0.95) * sh as f64).round() as u32) & !1;
+    let max_w = sw.saturating_sub(x).max(16);
+    let max_h = sh.saturating_sub(y).max(16);
+    let w = (((r.w.clamp(0.02, 1.0) * sw as f64).round() as u32) & !1).clamp(16, max_w);
+    let h = (((r.h.clamp(0.02, 1.0) * sh as f64).round() as u32) & !1).clamp(16, max_h);
+    (x, y, w, h)
+}
+
 fn build_video_filters(
+    crop_rect: &Option<NormRect>,
+    src_w: u32,
+    src_h: u32,
     base_filters: Vec<String>,
     rotate: u16,
     speed: f64,
 ) -> Option<String> {
-    let mut parts = base_filters;
+    let mut parts = Vec::new();
+    if let Some(cr) = crop_rect {
+        let (cx, cy, cw, ch) = resolve_pixel_rect(cr, src_w, src_h);
+        parts.push(format!("crop={cw}:{ch}:{cx}:{cy}"));
+    }
+    parts.extend(base_filters);
     match rotate {
         90 => parts.push("transpose=1".to_string()),
         180 => parts.push("hflip,vflip".to_string()),
@@ -383,6 +430,31 @@ fn build_video_filters(
         None
     } else {
         Some(parts.join(","))
+    }
+}
+
+fn append_video_filter_args(
+    args: &mut Vec<String>,
+    options: &CompressOptions,
+    linear_vf: &str,
+    map_audio: bool,
+) {
+    if let Some(ref br) = options.blur_rect {
+        let (bx, by, bw, bh) = resolve_pixel_rect(br, options.src_width, options.src_height);
+        let tail = if linear_vf == "null" || linear_vf.is_empty() {
+            String::new()
+        } else {
+            format!(",{linear_vf}")
+        };
+        let graph = format!(
+            "[0:v]split[klipz_m][klipz_b];[klipz_b]crop={bw}:{bh}:{bx}:{by},boxblur=20:2[klipz_bl];[klipz_m][klipz_bl]overlay={bx}:{by}{tail}[klipz_v]"
+        );
+        args.extend(["-filter_complex".into(), graph, "-map".into(), "[klipz_v]".into()]);
+        if map_audio {
+            args.extend(["-map".into(), "0:a?".into()]);
+        }
+    } else if !linear_vf.is_empty() && linear_vf != "null" {
+        args.extend(["-vf".into(), linear_vf.into()]);
     }
 }
 
@@ -424,8 +496,15 @@ pub async fn compress_video(
     if plan.cap_fps_30 {
         base_vf.push("fps=30".to_string());
     }
-    let vf = build_video_filters(base_vf, options.rotate, speed)
-        .unwrap_or_else(|| "null".to_string());
+    let vf = build_video_filters(
+        &options.crop_rect,
+        options.src_width,
+        options.src_height,
+        base_vf,
+        options.rotate,
+        speed,
+    )
+    .unwrap_or_else(|| "null".to_string());
     let af = build_audio_filter(speed);
 
     let start_str = format!("{:.3}", options.start_time);
@@ -467,13 +546,17 @@ pub async fn compress_video(
                     conv_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
                 }
             } else {
-                if let Some(vf_str) = build_video_filters(
+                let conv_vf = build_video_filters(
+                    &options.crop_rect,
+                    options.src_width,
+                    options.src_height,
                     vec!["scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()],
                     options.rotate,
                     speed,
-                ) {
-                    conv_args.extend(["-vf".into(), vf_str]);
-                }
+                )
+                .unwrap_or_else(|| "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+                let keep_audio = !(options.mute || !options.has_audio);
+                append_video_filter_args(&mut conv_args, &options, &conv_vf, keep_audio);
 
                 match fmt.as_str() {
                     "avi" => {
@@ -610,12 +693,19 @@ pub async fn compress_video(
             let gif_base = vec![
                 "fps=12,scale='min(480,iw)':-1:flags=lanczos".to_string(),
             ];
-            let pre_gif = build_video_filters(gif_base, options.rotate, speed)
-                .unwrap_or_else(|| "fps=12".to_string());
+            let pre_gif = build_video_filters(
+                &options.crop_rect,
+                options.src_width,
+                options.src_height,
+                gif_base,
+                options.rotate,
+                speed,
+            )
+            .unwrap_or_else(|| "fps=12".to_string());
             let gif_filter = format!(
                 "{pre_gif},split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer"
             );
-            let gif_args = vec![
+            let mut gif_args = vec![
                 "-nostdin".into(),
                 "-y".into(),
                 "-ss".into(),
@@ -624,18 +714,34 @@ pub async fn compress_video(
                 options.input_path.clone(),
                 "-t".into(),
                 dur_str,
-                "-vf".into(),
-                gif_filter.into(),
+            ];
+            if options.blur_rect.is_some() {
+                let (bx, by, bw, bh) = resolve_pixel_rect(
+                    options.blur_rect.as_ref().unwrap(),
+                    options.src_width,
+                    options.src_height,
+                );
+                let full_graph = format!(
+                    "[0:v]split[km][kb];[kb]crop={bw}:{bh}:{bx}:{by},boxblur=20:2[kbl];[km][kbl]overlay={bx}:{by},{gif_filter}[kv]"
+                );
+                gif_args.extend(["-filter_complex".into(), full_graph, "-map".into(), "[kv]".into()]);
+            } else {
+                gif_args.extend(["-vf".into(), gif_filter]);
+            }
+            gif_args.extend([
                 "-loop".into(),
                 "0".into(),
                 "-progress".into(),
                 "pipe:1".into(),
                 options.output_path.clone(),
-            ];
+            ]);
             run_ffmpeg_pass(&app, &state, gif_args, trim_duration, 1, 1).await?;
         }
         "note" => {
             let note_vf = build_video_filters(
+                &options.crop_rect,
+                options.src_width,
+                options.src_height,
                 vec!["crop='min(iw,ih)':'min(iw,ih)',scale=640:640,fps=30".to_string()],
                 options.rotate,
                 speed,
@@ -652,11 +758,12 @@ pub async fn compress_video(
                 options.input_path.clone(),
                 "-t".into(),
                 dur_str,
-                "-vf".into(),
-                note_vf,
+            ];
+            append_video_filter_args(&mut note_args, &options, &note_vf, plan.audio_bitrate_kbps > 0);
+            note_args.extend([
                 "-c:v".into(),
                 if use_hw { hw.into() } else { "libx264".into() },
-            ];
+            ]);
             if !use_hw {
                 note_args.extend(["-preset".into(), "fast".into()]);
             } else if hw == "h264_nvenc" {
@@ -706,7 +813,7 @@ pub async fn compress_video(
         }
         _ if options.two_pass && options.hw_encoder.is_none() => {
             // Pass 1 (CPU libx264 2-pass)
-            let pass1_args = vec![
+            let mut pass1_args = vec![
                 "-nostdin".into(),
                 "-y".into(),
                 "-ss".into(),
@@ -715,8 +822,9 @@ pub async fn compress_video(
                 options.input_path.clone(),
                 "-t".into(),
                 dur_str.clone(),
-                "-vf".into(),
-                vf.clone(),
+            ];
+            append_video_filter_args(&mut pass1_args, &options, &vf, false);
+            pass1_args.extend([
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
@@ -733,7 +841,7 @@ pub async fn compress_video(
                 "-progress".into(),
                 "pipe:1".into(),
                 null_sink.into(),
-            ];
+            ]);
 
             run_ffmpeg_pass(&app, &state, pass1_args, trim_duration, 1, 2).await?;
 
@@ -747,8 +855,9 @@ pub async fn compress_video(
                 options.input_path.clone(),
                 "-t".into(),
                 dur_str,
-                "-vf".into(),
-                vf,
+            ];
+            append_video_filter_args(&mut pass2_args, &options, &vf, plan.audio_bitrate_kbps > 0);
+            pass2_args.extend([
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
@@ -759,7 +868,7 @@ pub async fn compress_video(
                 "2".into(),
                 "-passlogfile:v".into(),
                 pass_log_str.clone(),
-            ];
+            ]);
 
             if plan.audio_bitrate_kbps == 0 {
                 pass2_args.push("-an".into());
@@ -811,11 +920,12 @@ pub async fn compress_video(
                 options.input_path.clone(),
                 "-t".into(),
                 dur_str,
-                "-vf".into(),
-                vf,
+            ];
+            append_video_filter_args(&mut single_args, &options, &vf, plan.audio_bitrate_kbps > 0);
+            single_args.extend([
                 "-c:v".into(),
                 if use_hw { hw.into() } else { "libx264".into() },
-            ];
+            ]);
             if !use_hw {
                 single_args.extend(["-preset".into(), "fast".into()]);
             } else if hw == "h264_nvenc" {
@@ -944,6 +1054,7 @@ pub fn resolve_output_next_to_source(
 
     let (suffix, ext) = match mode.as_deref() {
         Some("clean_meta") => ("klipz_clean".to_string(), orig_ext),
+        Some("merge") => ("klipz_merged".to_string(), "mp4".to_string()),
         Some("convert") => ("klipz_conv".to_string(), fmt_ext),
         Some("copy") => ("klipz_trim".to_string(), "mp4".to_string()),
         Some("note") => ("klipz_circle".to_string(), "mp4".to_string()),
@@ -1073,5 +1184,186 @@ pub async fn extract_compare_frames(
     Ok(CompareFrames {
         before_path: before_str,
         after_path: after_str,
+    })
+}
+
+#[tauri::command]
+pub async fn inspect_metadata(app: AppHandle, path: String) -> Result<MetadataReport, String> {
+    let output = app
+        .shell()
+        .sidecar("ffprobe")
+        .map_err(|e| format!("Failed to create ffprobe sidecar: {e}"))?
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_chapters",
+            "-show_streams",
+            &path,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
+
+    if !output.status.success() {
+        return Err("ffprobe failed to read metadata".to_string());
+    }
+
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Failed to parse ffprobe JSON: {e}"))?;
+
+    let mut tags = Vec::new();
+    if let Some(obj) = json["format"]["tags"].as_object() {
+        for (k, v) in obj {
+            tags.push(MetadataTag {
+                scope: "Container".to_string(),
+                key: k.clone(),
+                value: v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()),
+            });
+        }
+    }
+
+    if let Some(streams) = json["streams"].as_array() {
+        for s in streams {
+            let codec_type = s["codec_type"].as_str().unwrap_or("stream");
+            let scope = match codec_type {
+                "video" => "Video",
+                "audio" => "Audio",
+                _ => "Stream",
+            };
+            if let Some(obj) = s["tags"].as_object() {
+                for (k, v) in obj {
+                    tags.push(MetadataTag {
+                        scope: scope.to_string(),
+                        key: k.clone(),
+                        value: v.as_str().map(|sv| sv.to_string()).unwrap_or_else(|| v.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    let chapters_count = json["chapters"].as_array().map(|a| a.len()).unwrap_or(0);
+    let format_name = json["format"]["format_name"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string();
+    let filename = PathBuf::from(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+
+    Ok(MetadataReport {
+        filename,
+        format_name,
+        chapters_count,
+        tags,
+    })
+}
+
+#[tauri::command]
+pub async fn merge_videos(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    output_path: String,
+    strip_metadata: bool,
+) -> Result<CompressResult, String> {
+    if paths.len() < 2 {
+        return Err("Select at least 2 videos to merge".to_string());
+    }
+    if let Ok(mut cancelled) = state.cancelled.lock() {
+        *cancelled = false;
+    }
+
+    let mut metas = Vec::with_capacity(paths.len());
+    for p in &paths {
+        metas.push(probe_video(app.clone(), p.clone()).await?);
+    }
+
+    let target_w = (metas[0].width.min(1920).max(16)) & !1;
+    let target_h = (metas[0].height.min(1080).max(16)) & !1;
+    let total_dur: f64 = metas.iter().map(|m| m.duration).sum::<f64>().max(0.5);
+
+    let mut args: Vec<String> = vec!["-nostdin".into(), "-y".into()];
+    for p in &paths {
+        args.extend(["-i".into(), p.clone()]);
+    }
+
+    let mut filter_parts = Vec::new();
+    let mut concat_inputs = String::new();
+    for (i, m) in metas.iter().enumerate() {
+        filter_parts.push(format!(
+            "[{i}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]"
+        ));
+        if m.has_audio {
+            filter_parts.push(format!(
+                "[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo[a{i}]"
+            ));
+        } else {
+            let d = m.duration.max(0.1);
+            filter_parts.push(format!(
+                "aevalsrc=0:s=48000:c=stereo:d={d:.3}[a{i}]"
+            ));
+        }
+        concat_inputs.push_str(&format!("[v{i}][a{i}]"));
+    }
+
+    filter_parts.push(format!(
+        "{concat_inputs}concat=n={}:v=1:a=1[outv][outa]",
+        metas.len()
+    ));
+
+    args.extend([
+        "-filter_complex".into(),
+        filter_parts.join(";"),
+        "-map".into(),
+        "[outv]".into(),
+        "-map".into(),
+        "[outa]".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "fast".into(),
+        "-crf".into(),
+        "22".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "160k".into(),
+    ]);
+
+    if strip_metadata {
+        args.extend([
+            "-map_metadata".into(),
+            "-1".into(),
+            "-map_chapters".into(),
+            "-1".into(),
+            "-fflags".into(),
+            "+bitexact".into(),
+        ]);
+    }
+
+    args.extend([
+        "-movflags".into(),
+        "+faststart".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        output_path.clone(),
+    ]);
+
+    run_ffmpeg_pass(&app, &state, args, total_dur, 1, 1).await?;
+
+    let final_size_bytes = std::fs::metadata(&output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    Ok(CompressResult {
+        output_path,
+        final_size_bytes,
+        video_bitrate_kbps: 0,
+        target_height: target_h,
     })
 }

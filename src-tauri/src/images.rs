@@ -1,7 +1,8 @@
+use crate::utils::TempTracker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 use tauri_plugin_shell::ShellExt;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -177,4 +178,19 @@ pub async fn convert_image(
         output_path: options.output_path,
         final_size_bytes,
     })
+}
+
+#[tauri::command]
+pub fn save_temp_png(
+    tracker: State<'_, TempTracker>,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!("klipz_annot_{}_{}.png", std::process::id(), stamp));
+    std::fs::write(&out_path, &bytes).map_err(|e| format!("Failed to write temp PNG: {e}"))?;
+    tracker.track(out_path.clone());
+    Ok(out_path.to_string_lossy().to_string())
 }

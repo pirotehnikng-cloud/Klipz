@@ -3,7 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
+  ArrowDown,
+  ArrowUp,
+  Check,
   CheckCircle2,
+  Copy,
   Film,
   FolderOpen,
   Plus,
@@ -38,6 +42,7 @@ interface Props {
   items: BatchVideoItem[];
   onAddFiles: (paths: string[]) => void;
   onRemoveItem: (path: string) => void;
+  onMoveItem: (index: number, delta: -1 | 1) => void;
   onClearAll: () => void;
   onUpdateItem: (path: string, patch: Partial<BatchVideoItem>) => void;
 }
@@ -49,49 +54,65 @@ export default function BatchQueue({
   items,
   onAddFiles,
   onRemoveItem,
+  onMoveItem,
   onClearAll,
   onUpdateItem,
 }: Props) {
-  const [batchMode, setBatchMode] = useState<"compress" | "convert" | "clean_meta">(
-    "compress"
-  );
+  const [batchMode, setBatchMode] = useState<
+    "compress" | "convert" | "clean_meta" | "merge"
+  >("compress");
   const [targetSizeMb, setTargetSizeMb] = useState(25);
   const [targetFormat, setTargetFormat] =
     useState<(typeof TARGET_FORMATS)[number]>("mp4");
   const [stripMeta, setStripMeta] = useState(true);
   const [running, setRunning] = useState(false);
+  const [mergedResult, setMergedResult] = useState<CompressResult | null>(null);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [copiedMerge, setCopiedMerge] = useState(false);
 
   const t =
     lang === "ru"
       ? {
           dropTitle: "Перетащите несколько видео или нажмите для выбора",
-          dropSub: "Пакетное сжатие, перекодирование или очистка метаданных",
+          dropSub: "Пакетное сжатие, конвертация, очистка метаданных или склейка",
           add: "Добавить",
           clear: "Очистить",
-          modeCompress: "Сжать под размер",
-          modeConvert: "Конвертировать",
-          modeClean: "Удалить метаданные",
+          modeCompress: "Сжать",
+          modeConvert: "Формат",
+          modeClean: "Мета",
+          modeMerge: "Склеить",
+          mergeHint: "Соединяет все клипы по порядку в один MP4 (стрелками меняйте порядок).",
+          mergeNeed2: "Добавьте минимум 2 видео для склейки.",
           targetSize: "Лимит на файл",
           format: "Формат",
           stripMeta: "Удалять метаданные",
           start: (n: number) => `Обработать все (${n})`,
-          running: "Выполняется очередь...",
+          startMerge: (n: number) => `Склеить ${n} клипов`,
+          running: "Обработка...",
           openFolder: "В папку",
+          copy: "Копировать",
+          copied: "Скопировано",
         }
       : {
           dropTitle: "Drop multiple videos or click to browse",
-          dropSub: "Batch compress, convert format, or strip metadata",
+          dropSub: "Batch compress, convert format, strip metadata, or merge clips",
           add: "Add",
           clear: "Clear",
-          modeCompress: "Compress to size",
-          modeConvert: "Convert format",
-          modeClean: "Strip metadata",
+          modeCompress: "Compress",
+          modeConvert: "Format",
+          modeClean: "Meta",
+          modeMerge: "Merge",
+          mergeHint: "Joins all clips in order into a single MP4 (use arrows to reorder).",
+          mergeNeed2: "Add at least 2 videos to merge.",
           targetSize: "Target size per file",
           format: "Format",
           stripMeta: "Strip metadata",
           start: (n: number) => `Process all (${n})`,
-          running: "Processing queue...",
+          startMerge: (n: number) => `Merge ${n} clips`,
+          running: "Processing...",
           openFolder: "Folder",
+          copy: "Copy",
+          copied: "Copied",
         };
 
   const handleBrowse = async () => {
@@ -113,6 +134,36 @@ export default function BatchQueue({
 
   const handleRunQueue = async () => {
     if (items.length === 0) return;
+    setMergedResult(null);
+    setMergeError(null);
+
+    if (batchMode === "merge") {
+      if (items.length < 2) {
+        setMergeError(t.mergeNeed2);
+        return;
+      }
+      setRunning(true);
+      try {
+        const outPath = await invoke<string>("resolve_output_next_to_source", {
+          inputPath: items[0].path,
+          targetSizeMb,
+          mode: "merge",
+          targetFormat: null,
+        });
+        const res = await invoke<CompressResult>("merge_videos", {
+          paths: items.map((i) => i.path),
+          outputPath: outPath,
+          stripMetadata: stripMeta,
+        });
+        setMergedResult(res);
+      } catch (err) {
+        setMergeError(String(err));
+      } finally {
+        setRunning(false);
+      }
+      return;
+    }
+
     setRunning(true);
     for (const item of items) {
       onUpdateItem(item.path, { status: "running", error: undefined });
@@ -142,6 +193,8 @@ export default function BatchQueue({
             rotate: 0,
             speed: 1.0,
             target_format: batchMode === "convert" ? targetFormat : null,
+            crop_rect: null,
+            blur_rect: null,
           },
         });
         onUpdateItem(item.path, {
@@ -205,19 +258,41 @@ export default function BatchQueue({
         </div>
 
         <div className="flex flex-col gap-2 max-h-[380px] overflow-y-auto">
-          {items.map((item) => (
+          {items.map((item, idx) => (
             <div
               key={item.path}
               className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs"
             >
-              <div className="min-w-0">
-                <p className="truncate text-zinc-200">{item.filename}</p>
-                <p className="text-[10px] text-zinc-500">
-                  {(item.size_bytes / (1024 * 1024)).toFixed(2)} MB
-                  {item.finalBytes != null
-                    ? ` → ${(item.finalBytes / (1024 * 1024)).toFixed(2)} MB`
-                    : ""}
-                </p>
+              <div className="min-w-0 flex items-center gap-2">
+                {batchMode === "merge" && !running && (
+                  <div className="flex flex-col gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => onMoveItem(idx, -1)}
+                      className="text-zinc-500 hover:text-zinc-200 disabled:opacity-20 cursor-pointer"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === items.length - 1}
+                      onClick={() => onMoveItem(idx, 1)}
+                      className="text-zinc-500 hover:text-zinc-200 disabled:opacity-20 cursor-pointer"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="truncate text-zinc-200">{item.filename}</p>
+                  <p className="text-[10px] text-zinc-500">
+                    {(item.size_bytes / (1024 * 1024)).toFixed(2)} MB
+                    {item.finalBytes != null
+                      ? ` → ${(item.finalBytes / (1024 * 1024)).toFixed(2)} MB`
+                      : ""}
+                  </p>
+                </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 {item.status === "running" && (
@@ -255,12 +330,13 @@ export default function BatchQueue({
       </div>
 
       <div className="lg:col-span-5 rounded-xl bg-zinc-900/70 border border-zinc-800 p-4 flex flex-col gap-4 h-fit">
-        <div className="grid grid-cols-3 gap-1.5 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
+        <div className="grid grid-cols-4 gap-1 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
           {(
             [
               { id: "compress", label: t.modeCompress },
               { id: "convert", label: t.modeConvert },
               { id: "clean_meta", label: t.modeClean },
+              { id: "merge", label: t.modeMerge },
             ] as const
           ).map((m) => (
             <button
@@ -268,7 +344,7 @@ export default function BatchQueue({
               type="button"
               disabled={running}
               onClick={() => setBatchMode(m.id)}
-              className={`py-2 px-1.5 rounded-lg text-[11px] font-medium cursor-pointer transition ${
+              className={`py-2 px-1 rounded-lg text-[11px] font-medium cursor-pointer transition ${
                 batchMode === m.id
                   ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
                   : "text-zinc-400 hover:text-zinc-200 border border-transparent"
@@ -278,6 +354,12 @@ export default function BatchQueue({
             </button>
           ))}
         </div>
+
+        {batchMode === "merge" && (
+          <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2">
+            {t.mergeHint}
+          </p>
+        )}
 
         {batchMode === "compress" && (
           <div>
@@ -361,10 +443,56 @@ export default function BatchQueue({
           className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer shadow-lg shadow-emerald-500/20 disabled:opacity-60"
         >
           <Sparkles className="w-4 h-4" />
-          {running ? t.running : t.start(items.length)}
+          {running
+            ? t.running
+            : batchMode === "merge"
+              ? t.startMerge(items.length)
+              : t.start(items.length)}
         </button>
 
-        {items.every((i) => i.status === "done") && (
+        {mergeError && (
+          <div className="rounded-lg bg-red-500/10 border border-red-500/40 px-3 py-2 text-xs text-red-300">
+            {mergeError}
+          </div>
+        )}
+
+        {mergedResult && (
+          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/40 p-3 flex flex-col gap-2">
+            <div className="text-xs text-emerald-300 flex items-center gap-2 font-medium">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              {(mergedResult.final_size_bytes / (1024 * 1024)).toFixed(2)} MB
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void revealItemInDir(mergedResult.output_path)}
+                className="py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 text-xs flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" /> {t.openFolder}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await invoke("copy_file_to_clipboard", {
+                    path: mergedResult.output_path,
+                  });
+                  setCopiedMerge(true);
+                  window.setTimeout(() => setCopiedMerge(false), 2000);
+                }}
+                className="py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-200 text-xs flex items-center justify-center gap-1 cursor-pointer"
+              >
+                {copiedMerge ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                {copiedMerge ? t.copied : t.copy}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {batchMode !== "merge" && items.every((i) => i.status === "done") && (
           <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/40 px-3 py-2 text-xs text-emerald-300 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             {lang === "ru" ? "Очередь завершена." : "Queue finished."}

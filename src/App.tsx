@@ -44,6 +44,7 @@ import {
 import BeforeAfterModal from "./BeforeAfterModal";
 import ImageWorkspace, { ImageItem } from "./ImageWorkspace";
 import BatchQueue, { BatchVideoItem } from "./BatchQueue";
+import VideoOverlayEditor, { NormRect } from "./VideoOverlayEditor";
 
 type Workspace = "video" | "batch" | "images";
 type Mode = "compress" | "copy" | "convert" | "note" | "gif" | "clean_meta";
@@ -112,6 +113,19 @@ interface CompareFrames {
   after_path: string;
 }
 
+interface MetadataTag {
+  scope: string;
+  key: string;
+  value: string;
+}
+
+interface MetadataReport {
+  filename: string;
+  format_name: string;
+  chapters_count: number;
+  tags: MetadataTag[];
+}
+
 const I18N = {
   ru: {
     subtitle: "Видео, запись экрана и картинки",
@@ -155,6 +169,15 @@ const I18N = {
     hwAccel: "Аппаратное ускорение",
     rotate: "Поворот",
     speed: "Скорость",
+    cropLabel: "Кроп",
+    cropOff: "Выкл",
+    cropCustom: "Свой",
+    blurBtn: "Блюр области",
+    blurClear: "Убрать блюр",
+    inspectMeta: "Что внутри?",
+    metaEmpty: "Скрытых тегов и глав не найдено.",
+    metaFound: (n: number, ch: number) =>
+      `Найдено тегов: ${n}${ch > 0 ? ` · глав: ${ch}` : ""}`,
     exact2Pass: "Точный (2-pass)",
     fast1Pass: "Быстрый (1-pass)",
     plan: "План кодирования:",
@@ -236,6 +259,15 @@ const I18N = {
     hwAccel: "Hardware acceleration",
     rotate: "Rotate",
     speed: "Speed",
+    cropLabel: "Crop",
+    cropOff: "Off",
+    cropCustom: "Custom",
+    blurBtn: "Blur area",
+    blurClear: "Clear blur",
+    inspectMeta: "Inspect tags",
+    metaEmpty: "No embedded tags or chapters found.",
+    metaFound: (n: number, ch: number) =>
+      `Found tags: ${n}${ch > 0 ? ` · chapters: ${ch}` : ""}`,
     exact2Pass: "Exact (2-pass)",
     fast1Pass: "Fast (1-pass)",
     plan: "Encoding plan:",
@@ -353,6 +385,13 @@ export default function App() {
     useState<(typeof CONVERT_FORMATS)[number]>("mp4");
   const [rotate, setRotate] = useState<0 | 90 | 180 | 270>(0);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
+  const [cropRect, setCropRect] = useState<NormRect | null>(null);
+  const [blurRect, setBlurRect] = useState<NormRect | null>(null);
+  const [activeOverlayTool, setActiveOverlayTool] = useState<
+    "crop" | "blur" | null
+  >(null);
+  const [metaReport, setMetaReport] = useState<MetadataReport | null>(null);
+  const [loadingMeta, setLoadingMeta] = useState(false);
   const [mute, setMute] = useState(false);
   const [twoPass, setTwoPass] = useState(true);
   const [saveNextToSource, setSaveNextToSource] = useState(true);
@@ -444,6 +483,10 @@ export default function App() {
     setError(null);
     setResult(null);
     setCompareFrames(null);
+    setMetaReport(null);
+    setCropRect(null);
+    setBlurRect(null);
+    setActiveOverlayTool(null);
     setPlayerError(false);
     setPreviewFramePath(null);
     setWorkspace("video");
@@ -524,6 +567,10 @@ export default function App() {
     setVideo(null);
     setResult(null);
     setCompareFrames(null);
+    setMetaReport(null);
+    setCropRect(null);
+    setBlurRect(null);
+    setActiveOverlayTool(null);
     setError(null);
     setPlayerError(false);
     setPreviewFramePath(null);
@@ -564,6 +611,15 @@ export default function App() {
     let unlistenRegion: (() => void) | undefined;
     let unlistenRegionCancel: (() => void) | undefined;
     let unlistenRecErr: (() => void) | undefined;
+    let unlistenTrayRec: (() => void) | undefined;
+
+    invoke<string | null>("take_startup_file")
+      .then((filePath) => {
+        if (filePath) {
+          void handleDroppedPaths([filePath]);
+        }
+      })
+      .catch(() => {});
 
     invoke<HwEncoderInfo | null>("detect_hw_encoder")
       .then((info) => {
@@ -637,6 +693,12 @@ export default function App() {
       unlistenRecErr = fn;
     });
 
+    listen("tray-toggle-record", () => {
+      toggleRecordRef.current();
+    }).then((fn) => {
+      unlistenTrayRec = fn;
+    });
+
     getCurrentWebview()
       .onDragDropEvent((event) => {
         if (event.payload.type === "over") {
@@ -667,6 +729,7 @@ export default function App() {
       unlistenRegion?.();
       unlistenRegionCancel?.();
       unlistenRecErr?.();
+      unlistenTrayRec?.();
       void unregister("CommandOrControl+Shift+R").catch(() => {});
     };
   }, []);
@@ -855,6 +918,8 @@ export default function App() {
           rotate,
           speed: playbackSpeed,
           target_format: mode === "convert" ? targetFormat : null,
+          crop_rect: cropRect,
+          blur_rect: blurRect,
         },
       });
       setResult(res);
@@ -922,6 +987,58 @@ export default function App() {
             : mode === "clean_meta"
               ? t.btnCleanMeta
               : t.btnCompress(targetSizeMb);
+
+  const applyCropPreset = (preset: "off" | "16:9" | "9:16" | "1:1" | "custom") => {
+    if (preset === "off") {
+      setCropRect(null);
+      if (activeOverlayTool === "crop") setActiveOverlayTool(null);
+      return;
+    }
+    setActiveOverlayTool("crop");
+    if (preset === "custom") {
+      setCropRect({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+      return;
+    }
+    if (!video || video.width === 0 || video.height === 0) {
+      setCropRect({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+      return;
+    }
+    const targetAspect =
+      preset === "16:9" ? 16 / 9 : preset === "9:16" ? 9 / 16 : 1;
+    const srcAspect = video.width / video.height;
+    let w = 1;
+    let h = 1;
+    if (srcAspect > targetAspect) {
+      w = targetAspect / srcAspect;
+      h = 0.92;
+      w = Math.min(1, w * 0.92);
+    } else {
+      h = srcAspect / targetAspect;
+      w = 0.92;
+      h = Math.min(1, h * 0.92);
+    }
+    setCropRect({
+      x: (1 - w) / 2,
+      y: (1 - h) / 2,
+      w,
+      h,
+    });
+  };
+
+  const handleInspectMetadata = async () => {
+    if (!video) return;
+    setLoadingMeta(true);
+    try {
+      const rep = await invoke<MetadataReport>("inspect_metadata", {
+        path: video.path,
+      });
+      setMetaReport(rep);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoadingMeta(false);
+    }
+  };
 
   const canCompare =
     result &&
@@ -1234,6 +1351,15 @@ export default function App() {
             onRemoveItem={(p) =>
               setBatchItems((prev) => prev.filter((x) => x.path !== p))
             }
+            onMoveItem={(idx, delta) =>
+              setBatchItems((prev) => {
+                const next = [...prev];
+                const target = idx + delta;
+                if (target < 0 || target >= next.length) return prev;
+                [next[idx], next[target]] = [next[target], next[idx]];
+                return next;
+              })
+            }
             onClearAll={() => setBatchItems([])}
             onUpdateItem={(p, patch) =>
               setBatchItems((prev) =>
@@ -1330,6 +1456,17 @@ export default function App() {
                       </div>
                     </div>
                   </div>
+                )}
+                {mode !== "copy" && mode !== "clean_meta" && (
+                  <VideoOverlayEditor
+                    srcWidth={video.width}
+                    srcHeight={video.height}
+                    cropRect={cropRect}
+                    blurRect={blurRect}
+                    activeTool={activeOverlayTool}
+                    onChangeCrop={setCropRect}
+                    onChangeBlur={setBlurRect}
+                  />
                 )}
               </div>
 
@@ -1551,9 +1688,41 @@ export default function App() {
                   </p>
                 )}
                 {mode === "clean_meta" && (
-                  <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2">
-                    {t.cleanMetaHint}
-                  </p>
+                  <div className="flex flex-col gap-2">
+                    <p className="text-[11px] text-zinc-400 bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-3 py-2">
+                      {t.cleanMetaHint}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={loadingMeta}
+                      onClick={() => void handleInspectMetadata()}
+                      className="text-xs px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 cursor-pointer transition"
+                    >
+                      {t.inspectMeta}
+                    </button>
+                    {metaReport && (
+                      <div className="rounded-lg bg-zinc-950 border border-zinc-800 p-2.5 text-[11px] max-h-40 overflow-y-auto flex flex-col gap-1">
+                        <div className="text-emerald-400 font-medium">
+                          {metaReport.tags.length === 0 && metaReport.chapters_count === 0
+                            ? t.metaEmpty
+                            : t.metaFound(metaReport.tags.length, metaReport.chapters_count)}
+                        </div>
+                        {metaReport.tags.map((tag, i) => (
+                          <div
+                            key={`${tag.scope}-${tag.key}-${i}`}
+                            className="flex justify-between gap-2 border-t border-zinc-900 pt-1 text-zinc-400"
+                          >
+                            <span className="font-mono text-zinc-300 shrink-0">
+                              [{tag.scope}] {tag.key}
+                            </span>
+                            <span className="truncate text-right" title={tag.value}>
+                              {tag.value}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 {/* Target size presets (for compress & note) */}
@@ -1619,63 +1788,116 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Rotate & Speed controls */}
+                {/* Rotate, Speed, Crop & Blur controls */}
                 {mode !== "copy" &&
                   mode !== "clean_meta" &&
                   !(mode === "convert" && (targetFormat === "mp3" || targetFormat === "m4a")) && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs">
-                        <span className="flex items-center gap-1.5 text-zinc-400">
-                          <RotateCw className="w-3.5 h-3.5 text-emerald-400" />
-                          {t.rotate}
-                        </span>
-                        <select
-                          disabled={compressing}
-                          value={rotate}
-                          onChange={(e) =>
-                            setRotate(Number(e.target.value) as 0 | 90 | 180 | 270)
-                          }
-                          className="bg-transparent font-mono text-zinc-200 focus:outline-none cursor-pointer"
-                        >
-                          <option value={0} className="bg-zinc-950">
-                            0°
-                          </option>
-                          <option value={90} className="bg-zinc-950">
-                            90°
-                          </option>
-                          <option value={180} className="bg-zinc-950">
-                            180°
-                          </option>
-                          <option value={270} className="bg-zinc-950">
-                            270°
-                          </option>
-                        </select>
+                    <div className="flex flex-col gap-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs">
+                          <span className="flex items-center gap-1.5 text-zinc-400">
+                            <RotateCw className="w-3.5 h-3.5 text-emerald-400" />
+                            {t.rotate}
+                          </span>
+                          <select
+                            disabled={compressing}
+                            value={rotate}
+                            onChange={(e) =>
+                              setRotate(Number(e.target.value) as 0 | 90 | 180 | 270)
+                            }
+                            className="bg-transparent font-mono text-zinc-200 focus:outline-none cursor-pointer"
+                          >
+                            <option value={0} className="bg-zinc-950">
+                              0°
+                            </option>
+                            <option value={90} className="bg-zinc-950">
+                              90°
+                            </option>
+                            <option value={180} className="bg-zinc-950">
+                              180°
+                            </option>
+                            <option value={270} className="bg-zinc-950">
+                              270°
+                            </option>
+                          </select>
+                        </div>
+
+                        <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs">
+                          <span className="flex items-center gap-1.5 text-zinc-400">
+                            <Gauge className="w-3.5 h-3.5 text-emerald-400" />
+                            {t.speed}
+                          </span>
+                          <select
+                            disabled={compressing}
+                            value={playbackSpeed}
+                            onChange={(e) => setPlaybackSpeed(Number(e.target.value))}
+                            className="bg-transparent font-mono text-zinc-200 focus:outline-none cursor-pointer"
+                          >
+                            <option value={0.5} className="bg-zinc-950">
+                              0.5x
+                            </option>
+                            <option value={1} className="bg-zinc-950">
+                              1.0x
+                            </option>
+                            <option value={1.5} className="bg-zinc-950">
+                              1.5x
+                            </option>
+                            <option value={2} className="bg-zinc-950">
+                              2.0x
+                            </option>
+                          </select>
+                        </div>
                       </div>
 
-                      <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs">
-                        <span className="flex items-center gap-1.5 text-zinc-400">
-                          <Gauge className="w-3.5 h-3.5 text-emerald-400" />
-                          {t.speed}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-zinc-400 mr-1">
+                          {t.cropLabel}:
                         </span>
-                        <select
+                        {(
+                          [
+                            { id: "off", label: t.cropOff },
+                            { id: "16:9", label: "16:9" },
+                            { id: "9:16", label: "9:16" },
+                            { id: "1:1", label: "1:1" },
+                            { id: "custom", label: t.cropCustom },
+                          ] as const
+                        ).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            disabled={compressing}
+                            onClick={() => applyCropPreset(p.id)}
+                            className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                              (p.id === "off" && !cropRect) ||
+                              (p.id !== "off" && cropRect && activeOverlayTool === "crop")
+                                ? "bg-emerald-500/15 border-emerald-500/60 text-emerald-300"
+                                : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                            }`}
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
                           disabled={compressing}
-                          value={playbackSpeed}
-                          onChange={(e) => setPlaybackSpeed(Number(e.target.value))}
-                          className="bg-transparent font-mono text-zinc-200 focus:outline-none cursor-pointer"
+                          onClick={() => {
+                            if (blurRect) {
+                              setBlurRect(null);
+                              if (activeOverlayTool === "blur")
+                                setActiveOverlayTool(null);
+                            } else {
+                              setBlurRect({ x: 0.3, y: 0.35, w: 0.35, h: 0.18 });
+                              setActiveOverlayTool("blur");
+                            }
+                          }}
+                          className={`ml-auto px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                            blurRect
+                              ? "bg-amber-500/20 border-amber-500/60 text-amber-300"
+                              : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                          }`}
                         >
-                          <option value={0.5} className="bg-zinc-950">
-                            0.5x
-                          </option>
-                          <option value={1} className="bg-zinc-950">
-                            1.0x
-                          </option>
-                          <option value={1.5} className="bg-zinc-950">
-                            1.5x
-                          </option>
-                          <option value={2} className="bg-zinc-950">
-                            2.0x
-                          </option>
-                        </select>
+                          {blurRect ? t.blurClear : t.blurBtn}
+                        </button>
                       </div>
                     </div>
                   )}
